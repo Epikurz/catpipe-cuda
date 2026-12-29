@@ -1,0 +1,72 @@
+"""Select a resident calculator without loading the native core at startup."""
+from pathlib import Path
+
+BACKENDS = ("auto", "hpnn", "turbomace")
+
+
+def resolve_backend(model, backend="auto"):
+    if backend not in BACKENDS:
+        raise ValueError(f"Unknown calculator backend {backend!r}")
+    suffix = Path(model).suffix.lower()
+    if suffix == ".model":
+        raise ValueError("Convert a trusted MACE checkpoint first: turbomace-export input.model -o input.tmace")
+    detected = "turbomace" if suffix == ".tmace" else "hpnn"
+    if backend not in ("auto", detected):
+        raise ValueError(f"Model {model} does not match backend {backend}; use .tmace for TurboMACE")
+    return detected
+
+
+def validate_stage(backend, stage):
+    if stage not in (None, "prepare", "filter", "search", "analyze"):
+        raise ValueError(f"Unknown {backend} stage {stage}")
+
+
+def create_engine(model, *, backend="auto", device="cuda:0", batch_size=8, d3=False,
+                  stage=None, **options):
+    """Return a calculator with calculate, calculate_batch and fixed-cell optimize."""
+    kind = resolve_backend(model, backend)
+    validate_stage(kind, stage)
+    if kind == "turbomace" and stage == "search" and not str(device).startswith("cuda"):
+        raise ValueError("TurboMACE TS search requires CUDA")
+    if kind == "hpnn":
+        if options.get("d3_backend") == "auto":
+            options.pop("d3_backend")
+        if options.get("d3_backend") == "turbomace":
+            raise ValueError("Use CC-D3 fast or reference in this distribution")
+        from .engine import Engine
+        return Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
+    from .turbo import TurboEngine
+    return TurboEngine(model, device=device, batch_size=batch_size, d3=d3, **options)
+
+
+def add_d3_backend(parser):
+    parser.add_argument("--d3-backend", choices=("auto", "fast", "reference"), default="auto")
+
+
+def add_backend_args(parser):
+    add_d3_backend(parser)
+    parser.add_argument("--backend", choices=BACKENDS, default="auto",
+                        help="auto selects TurboMACE for .tmace and HPNN otherwise")
+
+
+def cli_engine(args, parser, *, search=False):
+    try:
+        kind = resolve_backend(args.model, args.backend)
+        options = dict(harmonics=args.harmonics, radial=args.radial, message=args.message,
+                       d3_backend=args.d3_backend)
+        if hasattr(args, "d3_xc"):
+            options.update(d3_xc=args.d3_xc, d3_damping=args.d3_damping)
+        if hasattr(args, "skin"):
+            options.update(skin=args.skin, cuda_graph=not args.no_graph)
+        if kind == "turbomace":
+            tuning = ("harmonics", "radial", "message")
+            if any(options[k] != parser.get_default(k) for k in tuning) or getattr(args, "no_graph", False):
+                parser.error("HPNN tuning flags are not supported for TurboMACE")
+            options = {k: v for k, v in options.items() if k in ("skin", "d3_xc", "d3_damping", "d3_backend")}
+        size = getattr(args, "batch_size", 8)
+        if search and kind == "hpnn" and size == "auto":
+            size = 8
+        return create_engine(args.model, backend=kind, device=args.device,
+                             batch_size=size, d3=args.d3, **options)
+    except (ImportError, ValueError) as exc:
+        parser.error(str(exc))

@@ -1,0 +1,44 @@
+{
+  "defaults": {
+    "steps": 500,
+    "fmax": 0.05,
+    "max_pairs": 6,
+    "min_pairs": 3,
+    "good_target": 1,
+    "ts_profile": "co-fast",
+    "ts_window": 3,
+    "ts_slots": 3
+  },
+  "reactions": [
+    {
+      "name": "CO -> C + O",
+      "reactant": "CO",
+      "products": [
+        "C",
+        "O"
+      ]
+    },
+    {
+      "name": "OH -> O + H",
+      "reactant": "OH",
+      "products": [
+        "O",
+        "H"
+      ]
+    },
+    {
+      "type": "transfer",
+      "name": "CO + CO -> C + CO2",
+      "donor": [
+        "CO",
+        "C"
+      ],
+      "acceptor": [
+        "CO",
+        "CO2"
+      ],
+      "element": "O",
+      "max_structures": 50
+    }
+  ]
+}

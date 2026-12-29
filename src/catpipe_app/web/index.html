@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CatPipe CUDA · 反应网络工作台</title>
+<link rel="stylesheet" href="app.css">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="desk.css">
+<script defer src="app.js"></script>
+<script defer src="sketch.js"></script>
+<script defer src="catalog.js"></script>
+<script defer src="pes.js"></script>
+<script defer src="surfaces.js"></script>
+<script defer src="desk.js"></script>
+<header><b>CatPipe <em>CUDA</em></b><div id="tabs"></div></header><div id="desk" hidden></div><div id="viewer"><div id="bar"><b>结构浏览器</b><button id="backEditor" hidden>返回项目设置</button><select id="projects" aria-label="切换项目"></select><button id="refresh">刷新</button></div>
+<div id="stats"></div>
+<main>
+<aside>
+<h3>反应列表 <small id="count"></small></h3>
+<input id="query" type="search" placeholder="搜索反应，如 CO 或 CH3" aria-label="搜索反应">
+<select id="filter" aria-label="筛选状态"><option value="">全部状态</option><option value="verified">Verified</option><option value="good">Good 未验证</option><option value="other">其余反应</option></select>
+<nav></nav>
+</aside>
+<section>
+<div id="title"><h2></h2><span id="quality"></span></div>
+<div id="sub"></div>
+<p id="notice" role="status"></p>
+<article hidden>
+<div class="toolbar"><select id="saddles" aria-label="按 TS 能量选择构型"></select>
+<button id="play">播放虚频动画</button><button id="save">↓ XYZ</button></div>
+<div id="super"><b>超胞</b>
+<label>a <input id="na" value="1" min="1" max="6" type="number"></label>
+<label>b <input id="nb" value="1" min="1" max="6" type="number"></label>
+<label>c <input id="nc" value="1" min="1" max="6" type="number"></label>
+<button data-repeat="1">原胞</button><button data-repeat="2">2×2×1</button><button data-repeat="3">3×3×1</button>
+<button id="cell">晶胞线</button><small id="copies"></small></div>
+<div id="view"></div>
+<div id="tools"><span id="legend"></span><button id="links" title="按共价半径估算，仅计算显示范围内的近邻">近邻连线</button><button id="top">俯视</button><button id="side">侧视</button><button id="reset">复位</button></div>
+<small>拖动旋转 · Shift 拖动平移 · 滚轮缩放 · 双击放大单帧 · 点击原子查看坐标</small>
+<p id="atom"></p>
+<div id="metrics"></div>
+<p id="origin"></p>
+</article>
+</section></main></div>
+</html>

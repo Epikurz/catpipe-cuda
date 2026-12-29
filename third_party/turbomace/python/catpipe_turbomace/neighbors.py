@@ -1,0 +1,1560 @@
+"""Neighbour lists for ``ase.Atoms``, in the graph convention of the engine.
+
+Lists are built with the native C++ neighbour list or, optionally, with vesin.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from typing import Callable, List, Sequence, Tuple
+
+import numpy as np
+
+from ._graph_version import next_graph_version
+from ._env import env_off
+from ._memory import _is_oom
+
+
+
+def _single_nl(atoms, cutoff: float, backend: str = "native", images: bool = False):
+    """Full neighbour list: (i, j, S) with vec = pos[j] - pos[i] + S @ cell.
+
+    Returns int64 ``i``, ``j`` and float64 ``S``. With ``images=True`` (not for the ``"cuda"``
+    backend) the arrays are returned as the search made them, without a copy where it can be avoided:
+    int32 ``i``, ``j`` and int32 integer image indices ``S`` of shape ``(E, 3)``.
+    """
+    if backend == "cuda":
+        return _cuda_nl_numpy(atoms, cutoff)
+    if backend == "native":
+        from . import _core
+
+        pbc = [bool(b) for b in atoms.pbc]
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64)
+        i, j, S = _core.neighbor_list(np.ascontiguousarray(atoms.positions, dtype=np.float64),
+                                      cell, pbc, float(cutoff))
+        if images:
+            return (np.asarray(i, dtype=np.int32), np.asarray(j, dtype=np.int32),
+                    np.asarray(S, dtype=np.int32).reshape(-1, 3))
+        return (np.asarray(i, dtype=np.int64), np.asarray(j, dtype=np.int64),
+                np.asarray(S, dtype=np.float64).reshape(-1, 3))
+    i, j, S = _vesin_nl(atoms.positions, atoms.cell.array, atoms.pbc, cutoff)
+    if images:
+        # vesin's integer shifts are exact; a float or wider shift array is rounded to int32
+        return (i.astype(np.int32, copy=False), j.astype(np.int32, copy=False),
+                np.rint(S).astype(np.int32) if S.dtype.kind == "f" else S.astype(np.int32, copy=False))
+    return i.astype(np.int64), j.astype(np.int64), S.astype(np.float64)
+
+
+def _vesin_nl(positions, cell, pbc, cutoff: float):
+    """vesin's full list of one structure, as it returns it: ``(i, j, S)`` with ``vec = pos[j] - pos[i] + S @ cell``."""
+    from vesin import NeighborList
+
+    pos = np.asarray(positions, dtype=np.float64)
+    pbc = np.asarray(pbc, dtype=bool).reshape(3)
+    cell = np.asarray(cell, dtype=np.float64).reshape(3, 3)
+    if not pbc.any():
+        cell = np.zeros((3, 3))
+    nl = NeighborList(cutoff=float(cutoff), full_list=True)
+    return nl.compute(points=pos, box=cell, periodic=bool(pbc.all()) if pbc.all() or not pbc.any() else pbc,
+                      quantities="ijS")
+
+
+#: Names of the neighbour-list builders the ASE calculator and the torch-sim model take as ``neighbor_backend``.
+NEIGHBOR_BACKENDS = ("native", "vesin", "cuda")
+
+
+def check_neighbor_backend(backend: str) -> str:
+    """Validate a ``neighbor_backend`` argument (one of :data:`NEIGHBOR_BACKENDS`), returned as given."""
+    if backend not in NEIGHBOR_BACKENDS:
+        raise ValueError(f"neighbor_backend must be one of {', '.join(map(repr, NEIGHBOR_BACKENDS))}, "
+                         f"got {backend!r}")
+    return backend
+
+
+def torchsim_neighbor_list(backend: str):
+    """The neighbour list ``backend`` (see :data:`NEIGHBOR_BACKENDS`) with the signature of torch-sim's lists.
+
+    ``"cuda"`` is :func:`cuda_neighbor_list`. ``"native"`` (the C++ list, systems searched in parallel) and
+    ``"vesin"`` (one call per system) search on the host and return their tensors on the device of ``positions``.
+    Every function takes ``(positions, cell, pbc, cutoff, system_idx)`` and returns ``(mapping, system_mapping,
+    shifts_idx)`` as :func:`cuda_neighbor_list` describes.
+    """
+    if check_neighbor_backend(backend) == "cuda":
+        return cuda_neighbor_list
+
+    def host_neighbor_list(positions, cell, pbc, cutoff, system_idx):
+        import torch
+
+        dev = positions.device
+        # Copy to the host before widening: PyTorch 2.14 returns wrong values for an mps tensor converted to the CPU and
+        # float64 in one ``to``.
+        pos = positions.detach().cpu().to(torch.float64).contiguous()
+        cells = torch.as_tensor(cell).detach().cpu().to(torch.float64).reshape(-1, 3, 3)
+        pbcs = torch.as_tensor(pbc).detach().cpu().to(torch.bool).reshape(-1, 3)
+        sysidx = system_idx.detach().to(device="cpu", dtype=torch.int64)
+        n_systems = int(cells.shape[0])
+        if pbcs.shape[0] == 1 and n_systems != 1:
+            pbcs = pbcs.expand(n_systems, 3)
+        if backend == "native":
+            snd, rcv, esys, shifts = batched_neighbor_list(pos, cells, pbcs, float(cutoff), sysidx, n_systems)
+        else:
+            sysi = sysidx.numpy()
+            order = np.argsort(sysi, kind="stable")
+            bounds = np.searchsorted(sysi[order], np.arange(n_systems + 1))
+            parts = []
+            for s in range(n_systems):
+                idx = order[bounds[s]:bounds[s + 1]]
+                if len(idx):
+                    i, j, S = _vesin_nl(pos.numpy()[idx], cells[s].numpy(), pbcs[s].numpy(), cutoff)
+                    parts.append((idx[np.asarray(i, dtype=np.int64)], idx[np.asarray(j, dtype=np.int64)],
+                                  np.full(len(i), s, dtype=np.int64), np.asarray(S, dtype=np.float64).reshape(-1, 3)))
+            if not parts:
+                e = np.zeros(0, dtype=np.int64)
+                parts = [(e, e, e, np.zeros((0, 3)))]
+            snd, rcv, esys, shifts = (torch.from_numpy(np.concatenate(a)) for a in zip(*parts))
+        mapping = torch.stack([snd.to(torch.int64), rcv.to(torch.int64)])
+        return mapping.to(dev), esys.to(device=dev, dtype=torch.int64), shifts.round().to(device=dev,
+                                                                                          dtype=torch.int64)
+
+    host_neighbor_list.__name__ = host_neighbor_list.__qualname__ = f"{backend}_neighbor_list"
+    return host_neighbor_list
+
+
+# per-system search frame; the layout mirrors turbomace::NlSys (240 bytes) in cuda_neighbors.hpp
+
+_NLSYS = np.dtype([("cell", "f8", 9), ("cinv", "f8", 9), ("fmin", "f8", 3), ("fscale", "f8", 3),
+                   ("bin_off", "i8"), ("n", "i4", 3), ("reach", "i4", 3), ("periodic", "i4", 3),
+                   ("pad", "i4")])
+assert _NLSYS.itemsize == 240
+
+
+def _nl_raise(flags: int, bad_pair: int, N: int) -> None:
+    """Raise the error that the search's flag bits (``err``) and ``bad_pair`` name, if any."""
+    if flags & 1:
+        raise RuntimeError("neighbour list: nonfinite position")
+    if flags & 2:
+        raise RuntimeError("neighbour list: periodic wrap count exceeds int32 range")
+    if flags & 16:
+        raise RuntimeError("neighbour list: nonfinite wrapped or image position")
+    if flags & 4:
+        raise RuntimeError(f"neighbour list: coincident atoms {bad_pair // N} and {bad_pair % N}")
+    if flags & 8:
+        raise RuntimeError("neighbour list: image shift exceeds int32 range")
+
+
+def _nl_table_numpy(frame, cinv, pbc_np, fmin_h, fmax_h, used, cutoff: float, N: int):
+    """The search's bin table with numpy (``TM_NL_TABLE=0``; the reference of :func:`_nl_table`)."""
+    S = cinv.shape[0]
+    # bin grid per system: half-cutoff bins along the lattice directions (a full cutoff scans about
+    # 6.5x more candidates than needed); the number of bins is capped by the number of atoms
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        h = 1.0 / np.linalg.norm(cinv, axis=1)  # distance between lattice planes, (S, 3)
+        extent = np.where(used[:, None], np.where(pbc_np, 1.0, np.maximum(fmax_h - fmin_h, 0.0)), 0.0)
+        length = extent * h
+    if not (np.isfinite(h).all() and (h > 0).all() and np.isfinite(length).all()):
+        raise RuntimeError("neighbour list: coordinate range cannot represent a finite search box")
+    n = np.clip(np.floor(length / (cutoff / 2.0)), 1, 1024).astype(np.int64)
+    total = float(n.prod(axis=1).sum())
+    max_bins = 8.0 * N + 64.0 * S
+    if total > max_bins:
+        n = np.maximum(1, (n * np.cbrt(max_bins / total)).astype(np.int64))
+    width = length / n
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        reach = np.where(width > 0, np.ceil(cutoff / width), 1.0)
+    reach = np.where(pbc_np, np.maximum(reach, 1.0), np.clip(reach, 1.0, n))
+    # at most 2^20 bins on each side, and at most 2^31 - 1 bin offsets scanned per atom, (2 reach + 1) per
+    # direction multiplied (the Metal kernel counts them in int)
+    if (reach > (1 << 20)).any() or ((2.0 * reach + 1.0).prod(axis=1) > 2**31 - 1).any():
+        raise RuntimeError("neighbour list: periodic image count exceeds integer range")
+    scaled = ~pbc_np & (extent > 0) & (n > 1)
+    fscale = np.where(scaled, n / np.where(scaled, extent, 1.0), 0.0)
+    nbins = n.prod(axis=1)
+    tab = np.zeros(S, dtype=_NLSYS)
+    tab["cell"], tab["cinv"] = frame.reshape(S, 9), cinv.reshape(S, 9)
+    tab["fmin"] = np.where(used[:, None] & ~pbc_np, fmin_h, 0.0)
+    tab["fscale"], tab["n"], tab["reach"], tab["periodic"] = fscale, n, reach.astype(np.int64), pbc_np
+    tab["bin_off"] = np.concatenate([[0], np.cumsum(nbins)[:-1]])
+    total_bins = int(nbins.sum())
+    return tab, total_bins
+
+
+def _nl_table(frame, cinv, pbc_np, fmin_h, fmax_h, used, cutoff: float, N: int):
+    """``(tab, total_bins)``: one ``_NLSYS`` row per system and the number of bins.
+
+    ``frame``/``cinv`` (S, 3, 3), ``pbc_np`` (S, 3) bool, ``fmin_h``/``fmax_h`` (S, 3) the fractional extent of the atoms
+    on non-periodic axes, ``used`` (S,) bool: systems with atoms. Built by ``_core.nl_table`` in one call (about
+    40 small numpy operations cost 0.15-0.25 ms per rebuild), operation for operation the numpy code of
+    :func:`_nl_table_numpy`, so the table is bit-identical; ``TM_NL_TABLE=0`` uses the numpy code (A/B)."""
+    from . import _core
+
+    if os.environ.get("TM_NL_TABLE", "") == "0" or not hasattr(_core, "nl_table"):
+        return _nl_table_numpy(frame, cinv, pbc_np, fmin_h, fmax_h, used, cutoff, N)
+    S = cinv.shape[0]
+    tab = np.zeros(S, dtype=_NLSYS)
+    args = (np.ascontiguousarray(frame, dtype=np.float64), np.ascontiguousarray(cinv, dtype=np.float64),
+            np.ascontiguousarray(pbc_np, dtype=bool).view(np.uint8), np.ascontiguousarray(fmin_h, dtype=np.float64),
+            np.ascontiguousarray(fmax_h, dtype=np.float64), np.ascontiguousarray(used, dtype=bool).view(np.uint8),
+            float(cutoff), int(N))
+    raw = tab.view(np.uint8)
+    code, total_bins = _core.nl_table(*args, 0.0, raw)
+    if code == 3:  # more bins than 8 N + 64 S: scale them down by numpy's cube root, as the numpy code does
+        code, total_bins = _core.nl_table(*args, float(np.cbrt((8.0 * N + 64.0 * S) / float(total_bins))), raw)
+    if code == 1:
+        raise RuntimeError("neighbour list: coordinate range cannot represent a finite search box")
+    if code == 2:
+        raise RuntimeError("neighbour list: periodic image count exceeds integer range")
+    return tab, int(total_bins)
+
+
+_HOST_EXTENT_MAX_ATOMS = 16384  # the host pass is O(N); the device read it replaces costs about 0.5 ms at any size
+# ``_core.nl_extent`` is one block (it takes up to 2^18 atoms). It beats torch's parallel reductions for searches of a
+# few thousand atoms (clusters, C60 crystals, slabs) and no longer does at about 15000, so it is used for the small sizes.
+_KERNEL_EXTENT_MAX_ATOMS = 4096
+# above 4096 atoms ``nl_extent`` runs a multi-block kernel (TM_NL_EXTENT_MB, default on), which serves any size
+_KERNEL_EXTENT_MB_MAX_ATOMS = 1 << 30
+
+
+def _kernel_extent_max(core) -> int:
+    """Largest search that reads its extent with ``_core.nl_extent`` (TM_NL_EXTENT_MB=0: the one-block limit)."""
+    if getattr(core, "nl_extent_mb", False) and os.environ.get("TM_NL_EXTENT_MB", "") != "0":
+        return _KERNEL_EXTENT_MB_MAX_ATOMS
+    return _KERNEL_EXTENT_MAX_ATOMS
+
+
+def _extent_exact(cinv, pbc_np) -> bool:
+    """Whether every coordinate whose extent the search reads is a single product: on each non-periodic axis ``j`` of
+    each system, column ``j`` of the inverse frame has one non-zero entry, so ``f_j = sum_i x_i cinv[i, j]`` is that
+    product and two exact zeros whatever the order or contraction of the sum. Then NumPy, the ``nl_extent`` kernel and
+    torch's ``einsum`` give the same ``f_j`` bit for bit, and with it the same bin table and edges."""
+    return not (~pbc_np & ((cinv != 0).sum(axis=1) != 1)).any()
+
+
+def _host_extent(host_extent, cinv, pbc_np, N: int, S: int):
+    """``(fmin, fmax, used)`` of the GPU search's non-periodic branch, taken from host positions, or ``None``.
+
+    ``host_extent`` is ``(positions (N, 3) float64, counts (S,))`` with the atoms grouped by system in order, as
+    :meth:`TurboMACE.compute` has them. The search read this extent on the device: about seven small launches and a
+    synchronisation, 0.5 ms per call for a molecule, a cluster or a slab. The host values are used only when they are
+    the device's values bit for bit, so the bin table and the edges do not change: on every axis whose extent is read
+    (the non-periodic ones) the coordinate ``f_j = sum_i x_i cinv[i, j]`` must be a single product, the other two terms
+    exact zeros. That holds without a periodic axis (the frame is the identity) and for a slab whose non-periodic
+    lattice vector is orthogonal to the others. Anything else returns ``None`` and the device computes the extent as
+    before, as it does above ``_HOST_EXTENT_MAX_ATOMS`` atoms, where the host pass would cost more than the device's.
+    ``TM_NL_HOST_EXTENT=0`` always returns ``None`` (A/B)."""
+    if N > _HOST_EXTENT_MAX_ATOMS or os.environ.get("TM_NL_HOST_EXTENT", "") == "0":
+        return None
+    pos_h, counts = host_extent
+    counts = np.asarray(counts, dtype=np.int64)
+    if pos_h.shape != (N, 3) or pos_h.dtype != np.float64 or counts.shape != (S,) or int(counts.sum()) != N:
+        return None
+    if not _extent_exact(cinv, pbc_np):
+        return None
+    used = counts > 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        if S == 1:
+            f = pos_h if not pbc_np.any() else pos_h @ cinv[0]  # (no periodic axis: the frame is the identity)
+            fmin, fmax = f.min(axis=0)[None], f.max(axis=0)[None]
+        else:
+            f = np.einsum("ni,nij->nj", pos_h, np.repeat(cinv, counts, axis=0))
+            starts = (np.cumsum(counts) - counts)[used]
+            fmin, fmax = np.full((S, 3), np.inf), np.full((S, 3), -np.inf)
+            fmin[used], fmax[used] = np.minimum.reduceat(f, starts, axis=0), np.maximum.reduceat(f, starts, axis=0)
+    return fmin, fmax, used
+
+
+def _check_cutoff(cutoff: float) -> None:
+    """The cutoff check of the GPU searches (CUDA, Metal)."""
+    if not (math.isfinite(cutoff) and cutoff > 0 and math.isfinite(cutoff * cutoff) and cutoff * cutoff > 0):
+        raise RuntimeError("neighbour list: cutoff and its square must be finite and positive")
+
+
+def _check_cells(cell_np, N: int) -> None:
+    """The cell checks of the GPU searches: some cell when there are atoms, and finite values."""
+    if int(cell_np.shape[0]) == 0 and N:
+        raise ValueError("neighbour list: system_idx must be in [0, number of cells)")
+    if not np.isfinite(cell_np).all():
+        raise RuntimeError("neighbour list: cell must contain only finite values")
+
+
+_DEPENDENT = "neighbour list: singular cell (the periodic cell vectors are linearly dependent)"
+
+
+def _det(cells):
+    """``np.linalg.det`` of a cell or stack of cells, NaN where a cell has a nonfinite entry: some LAPACKs (OpenBLAS
+    0.3.34 on arm64) return 0.0 for a matrix holding a NaN, which would make a nonfinite cell look singular."""
+    cells = np.asarray(cells)
+    with np.errstate(over="ignore", invalid="ignore"):
+        det = np.linalg.det(cells)
+    return np.where(np.isfinite(cells).all(axis=(-2, -1)), det, np.nan)
+
+
+def _open_frame(cell, pbc):
+    """The search frame of one partially periodic cell that is singular: ``cell`` (3, 3) with every non-periodic
+    row replaced by a unit vector orthogonal to the periodic rows (a slab: the unit normal of its two periodic rows; a
+    wire: two unit vectors orthogonal to its periodic row and to each other), as the native search (``neighbors.cpp``
+    ``open_frame``) completes it. The searches use it only for the fractional coordinates of the wrap and the bins: the
+    image shifts along non-periodic directions are zero, so the edges are those of any invertible cell with the same
+    periodic rows. Raises ``RuntimeError`` when the cell is periodic in all three directions ("singular cell") or its
+    periodic rows are themselves dependent."""
+    rows = [[float(v) for v in r] for r in np.asarray(cell, dtype=np.float64).reshape(3, 3)]
+    act = [k for k in range(3) if pbc[k]]
+    if len(act) == 3:
+        raise RuntimeError("neighbour list: singular cell")
+
+    def cross(a, b):
+        return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+    def unit(a):
+        n = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+        return [v / n for v in a] if 0.0 < n < math.inf else None
+
+    if len(act) == 2:
+        comp = [unit(cross(rows[act[0]], rows[act[1]]))]
+    else:
+        a, comp = unit(rows[act[0]]), [None]
+        if a is not None:
+            t = [0.0, 0.0, 0.0]
+            t[min(range(3), key=lambda c: abs(a[c]))] = 1.0  # the axis least aligned with the periodic row
+            u = unit(cross(a, t))
+            comp = [u, None if u is None else unit(cross(a, u))]
+    if any(c is None for c in comp):
+        raise RuntimeError(_DEPENDENT)
+    for k, c in zip([k for k in range(3) if not pbc[k]], comp):
+        rows[k] = c
+    frame = np.array(rows)
+    with np.errstate(all="ignore"):
+        if not abs(np.linalg.det(frame)) > 1e-12:
+            raise RuntimeError(_DEPENDENT)
+    return frame
+
+
+def _open_frames(cell_h, pbc_h):
+    """Host cells ``(S, 3, 3)`` with every partially periodic one that the searches find singular replaced by its search
+    frame (:func:`_open_frame`), where it has one; ``cell_h`` itself when none is. For the MD driver's failure paths,
+    which judge a structure's cell as the searches do."""
+    pbc_h = np.asarray(pbc_h, dtype=bool).reshape(-1, 3)
+    det = _det(cell_h)
+    out = cell_h
+    for s in np.flatnonzero(np.isfinite(det) & ~(np.abs(det) > 1e-12) & pbc_h.any(1) & ~pbc_h.all(1)):
+        try:
+            f = _open_frame(cell_h[s], pbc_h[s])
+        except RuntimeError:
+            continue
+        out = cell_h.copy() if out is cell_h else out
+        out[s] = f
+    return out
+
+
+def _search_frames(cell_np, pbc_np, lin=None, per_system=False):
+    """``(frame, cinv)`` of the GPU searches: the cell itself where something is periodic (it must be invertible, but
+    for a partially periodic cell that is singular along its open directions: :func:`_open_frame`), else the identity,
+    and the inverse of that frame.
+
+    The determinants and inverses are stacked LAPACK calls (the same per-matrix results as one call per system); ``lin``
+    gives the caller's ``(det, cinv)`` of every cell instead (CUDA drivers), ``per_system`` one call per system
+    (CUDA's ``TM_NL_PREP=0`` A/B path).
+    """
+    S = int(cell_np.shape[0])
+    per = pbc_np.any(axis=1)
+    frame, cinv = cell_np.copy(), np.empty_like(cell_np)
+    if per_system:
+        for s in range(S):
+            if per[s]:
+                det = _det(cell_np[s])
+                if not np.isfinite(det):
+                    raise RuntimeError("neighbour list: nonfinite cell determinant")
+                if not abs(det) > 1e-12:
+                    frame[s] = _open_frame(cell_np[s], pbc_np[s])
+                    cinv[s] = np.linalg.inv(frame[s])
+                else:
+                    cinv[s] = np.linalg.inv(cell_np[s])
+            else:
+                frame[s], cinv[s] = np.eye(3), np.eye(3)
+        per = per[:0]
+    else:
+        frame[~per] = np.eye(3)
+        cinv[~per] = np.eye(3)
+    if per.any():
+        cp = cell_np[per]
+        if lin is not None:  # the caller's stacked LAPACK results of every cell (the same per-matrix values)
+            det = np.where(np.isfinite(cp).all(axis=(1, 2)), lin[0][per], np.nan)
+        else:
+            det = _det(cp)
+        nonfinite = ~np.isfinite(det)
+        bad = nonfinite | ~(np.abs(det) > 1e-12)
+        if bad.any():
+            # in system order: a nonfinite determinant or a singular cell periodic in all three directions raises; a
+            # partially periodic singular cell takes its open frame
+            idx = np.flatnonzero(per)
+            for k in np.flatnonzero(bad):
+                if nonfinite[k]:
+                    raise RuntimeError("neighbour list: nonfinite cell determinant")
+                frame[idx[k]] = _open_frame(cell_np[idx[k]], pbc_np[idx[k]])
+            good = idx[~bad]
+            if good.size:
+                cinv[good] = lin[1][good] if lin is not None and lin[1] is not None else np.linalg.inv(cp[~bad])
+            cinv[idx[bad]] = np.linalg.inv(frame[idx[bad]])
+        else:
+            cinv[per] = lin[1][per] if lin is not None else np.linalg.inv(cp)
+    if not np.isfinite(cinv).all():
+        raise RuntimeError("neighbour list: nonfinite inverse cell")
+    return frame, cinv
+
+
+def _nl_cell_pbc(cell, pbc, cpu_first: bool):
+    """Checked ``(cell (S, 3, 3), pbc (S, 3))`` host arrays of a torch-sim style neighbour-list call: float64 row-vector
+    cells (``(3, 3)`` is one system) and bool flags (``(3,)`` applies to every system).
+
+    A tensor cell is converted to float64 on its device and then copied (CUDA), or copied first (``cpu_first``: mps has
+    no float64).
+    """
+    import torch
+
+    if torch.is_tensor(cell):
+        c = cell.detach()
+        c = c.cpu().to(torch.float64) if cpu_first else c.to(torch.float64).cpu()
+    cell_np = np.ascontiguousarray(c.numpy() if torch.is_tensor(cell) else np.asarray(cell, dtype=np.float64))
+    if cell_np.shape == (3, 3):
+        cell_np = cell_np[None]
+    if cell_np.ndim != 3 or cell_np.shape[1:] != (3, 3):
+        raise ValueError("cell must have shape (3, 3) or (n_systems, 3, 3)")
+    S = cell_np.shape[0]
+    pbc_arr = np.asarray(pbc.detach().cpu().numpy() if torch.is_tensor(pbc) else pbc, dtype=bool)
+    if pbc_arr.shape == (3,):
+        pbc_arr = np.tile(pbc_arr, (S, 1))
+    if pbc_arr.shape != (S, 3):
+        raise ValueError("pbc must have shape (3,) or (n_systems, 3)")
+    return cell_np, pbc_arr
+
+
+def _cuda_nl_core(pos, cell_np, pbc_np, cutoff: float, sysidx, self_interaction: bool = False, cells=None,
+                  receiver_limit: int = -1, counts_only: bool = False, prep=None,
+                  trusted_system: bool = False, lin=None, host_extent=None, ws=None):
+    """:func:`_cuda_nl_search`, with a CUDA out-of-memory error from the native code raised as
+    ``torch.cuda.OutOfMemoryError`` (as ``TurboMACE.compute_torch`` does), so callers that back off on
+    OOM (torch-sim's autobatchers, ``turbomace.relax``) recognise it."""
+    import torch
+
+    try:
+        return _cuda_nl_search(pos, cell_np, pbc_np, cutoff, sysidx, self_interaction, cells, receiver_limit, counts_only,
+                               prep, trusted_system, lin, host_extent, ws)
+    except RuntimeError as exc:
+        if _is_oom(exc) and not isinstance(exc, torch.cuda.OutOfMemoryError):
+            raise torch.cuda.OutOfMemoryError(f"CUDA out of memory in the TurboMACE neighbour list ({exc})") from exc
+        raise
+
+
+def _cuda_nl_search(pos, cell_np, pbc_np, cutoff: float, sysidx, self_interaction: bool = False, cells=None,
+                    receiver_limit: int = -1, counts_only: bool = False, prep=None, trusted_system: bool = False,
+                    lin=None, host_extent=None, ws=None):
+    """Cell-list neighbour search on the GPU. Returns ``(snd, rcv, shift)`` int32 CUDA tensors.
+
+    ``host_extent``: ``(positions, counts)`` on the host with the atoms grouped by system in order; lets the search of
+    a structure with a non-periodic axis skip its device read of the atoms' extent (:func:`_host_extent`).
+
+    ``cells``: a dict that receives the cell list the search used (``tab``, ``bin_id``, ``wrap``, ``xw``,
+    ``order``, ``bin_start``, ``system``, ``cutoff``, ``self_interaction``), so the engine can regenerate a
+    receiver's edges in the same order later (``engine.regen_edges``).
+
+    ``counts_only`` (needs ``cells``; a bool, or a callable of the edge count that returns one): skip the fill pass and the edge arrays, return ``(None, None, None)`` and put the
+    search's per-atom degree (``counts``, int64, input order: also the receiver degree of this symmetric list) and the
+    edge count (``n_edges``) in ``cells``; the engine builds its graph from them (``prepare_graph_counts``) and
+    regenerates every edge from the cell list. With ``receiver_limit`` (a domain's owned atoms first)
+    ``counts`` holds the receiver degrees (all neighbours of an owned atom, 0 for the rest) and ``ghost_counts`` each
+    owned atom's neighbours past the limit (one more count pass).
+
+    ``lin``: ``(det, cinv)``, the caller's stacked ``np.linalg.det`` and ``np.linalg.inv`` of every cell in ``cell_np``
+    (the drivers' rebuilds share them with the skin reference); LAPACK gives each matrix the same result in any
+    stack, so the edges are those of a search without it.
+
+    ``ws``: a dict that receives the uploaded bin table of this search as ``ws["tab_out"]`` (``None`` until it
+    exists), so the drivers' skin reference can keep views of its frames and inverses
+    (``_skin_reference_host``).
+
+    ``pos`` is a float64 CUDA tensor ``(N, 3)``, ``cell_np`` the row-vector cells ``(S, 3, 3)`` and
+    ``pbc_np`` the periodic flags ``(S, 3)`` as host numpy arrays, ``sysidx`` the system of every atom
+    (int64 CUDA tensor, any order). The edge ``k`` runs from atom ``snd[k]`` to ``rcv[k]`` with the
+    vector ``pos[rcv] - pos[snd] + shift @ cell``.
+    """
+    import torch
+
+    from . import _core
+
+    if not getattr(_core, "has_cuda", False):
+        raise RuntimeError("turbomace was built without CUDA support (no nvcc at build time)")
+    _check_cutoff(cutoff)
+    dev = pos.device
+    if ws is not None:
+        ws["tab_out"] = None  # set below once this search has its table
+    N, S = int(pos.shape[0]), int(cell_np.shape[0])
+    empty = (torch.empty(0, dtype=torch.int32, device=dev), torch.empty(0, dtype=torch.int32, device=dev),
+             torch.empty((0, 3), dtype=torch.int32, device=dev))
+    _check_cells(cell_np, N)
+    all_periodic = bool(pbc_np.all())
+    key = (float(cutoff), N, S, bool(self_interaction))
+    # a caller that repeats the search of the same cells (prep: fixed-cell MD rebuilds) keeps the host-side preparation
+    cached = prep.get("search") if prep is not None and cells is None and all_periodic and N else None
+    if cached is not None and cached[0] != key:
+        cached = None
+    if cached is None:
+        # frames: the cell itself where something is periodic (it must be invertible), else the identity
+        # (stacked LAPACK calls: the same per-matrix results as one call per system, without a Python loop that cost
+        # about 1 ms per rebuild of a relaxation batch of ~100 systems; TM_NL_PREP=0: one call per system, A/B)
+        frame, cinv = _search_frames(cell_np, pbc_np, lin=lin, per_system=env_off("TM_NL_PREP"))
+        if N == 0:
+            return empty
+    with torch.cuda.device(dev):
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        if cached is not None:
+            safe, bad_sys, total_bins, tab_t = cached[1:]
+        else:
+            # The range of system_idx is checked after the kernels (together with their error flags): the
+            # kernels and the indexing below use a clamped copy so that a bad index cannot fault the device.
+            if trusted_system:  # the caller built system_idx itself (compute()): in range by construction
+                safe, bad_sys = sysidx, None
+            else:
+                safe = sysidx.clamp(0, max(S - 1, 0))
+                bad_sys = ((sysidx < 0) | (sysidx >= S)).any()
+            if all_periodic:  # every axis wraps into [0, 1): nothing to learn from the positions
+                fmin_h = fmax_h = np.zeros((S, 3))
+                used = np.ones(S, dtype=bool)
+            else:  # non-periodic axes are binned over the extent of the atoms
+                ext = _host_extent(host_extent, cinv, pbc_np, N, S) if host_extent is not None else None
+                if ext is not None:  # the caller's host positions give the same values without the device
+                    fmin_h, fmax_h, used = ext
+                elif (N <= _kernel_extent_max(_core) and hasattr(_core, "nl_extent") and _extent_exact(cinv, pbc_np)
+                      and os.environ.get("TM_NL_EXTENT_KERNEL", "") != "0"):
+                    # positions that live on the device (the drivers' rebuilds): one kernel and one read instead of
+                    # the torch chain below, with its values where each coordinate is a single product
+                    cinv_t = torch.from_numpy(cinv).to(dev)
+                    ext_t = torch.empty(7 * S + 1, dtype=torch.int64, device=dev)
+                    _core.nl_extent(N, pos.data_ptr(), safe.data_ptr(), cinv_t.data_ptr(), S, ext_t.data_ptr(), stream)
+                    meta = ext_t.cpu().numpy()  # synchronises
+                    if meta[7 * S]:
+                        raise RuntimeError("neighbour list: nonfinite position")
+                    fmin_h = meta[:3 * S].view(np.float64).reshape(S, 3)
+                    fmax_h = meta[3 * S:6 * S].view(np.float64).reshape(S, 3)
+                    used = meta[6 * S:7 * S] > 0
+                else:
+                    cinv_t = torch.from_numpy(cinv).to(dev)
+                    f = torch.einsum("ni,nij->nj", pos, cinv_t[safe])
+                    idx = safe[:, None].expand(-1, 3)
+                    inf = torch.full((S, 3), float("inf"), dtype=torch.float64, device=dev)
+                    fmin = inf.scatter_reduce(0, idx, f, "amin", include_self=True)
+                    fmax = (-inf).scatter_reduce(0, idx, f, "amax", include_self=True)
+                    count = torch.bincount(safe, minlength=S)
+                    meta = torch.cat([fmin.flatten(), fmax.flatten(), count.double()]).cpu().numpy()  # synchronises
+                    fmin_h, fmax_h, count_h = meta[:3 * S].reshape(S, 3), meta[3 * S:6 * S].reshape(S, 3), meta[6 * S:]
+                    used = count_h > 0
+                if not (np.isfinite(fmin_h[used]).all() and np.isfinite(fmax_h[used]).all()):
+                    raise RuntimeError("neighbour list: nonfinite position")
+            tab, total_bins = _nl_table(frame, cinv, pbc_np, fmin_h, fmax_h, used, cutoff, N)
+            tab_t = torch.from_numpy(tab.view(np.uint8)).to(dev)
+            if prep is not None and cells is None and all_periodic:
+                prep["search"] = (key, safe, bad_sys, total_bins, tab_t)
+        if ws is not None:  # the skin reference reads the frames and inverses from this table (_skin_reference_host)
+            ws["tab_out"] = tab_t
+        if N <= 4096 and bad_sys is None and cells is None and hasattr(_core, "nl_prep_small") \
+                and os.environ.get("TM_NL_FUSE_SMALL", "1") != "0":
+            # small systems: assignment + stable sort + bin offsets in one block, count, scan, one read of the status,
+            # fill (4 launches instead of ~25; same edges bit for bit)
+            bin_id = torch.empty(N, dtype=torch.int64, device=dev)
+            wrap = torch.empty((N, 3), dtype=torch.int32, device=dev)
+            xw = torch.empty((N, 3), dtype=torch.float64, device=dev)
+            order = torch.empty(N, dtype=torch.int64, device=dev)
+            bin_start = torch.empty(total_bins + 1, dtype=torch.int64, device=dev)
+            counts = torch.empty(N, dtype=torch.int64, device=dev)
+            starts = torch.empty(N, dtype=torch.int64, device=dev)
+            status = torch.empty(4, dtype=torch.int64, device=dev)
+            sp_ = status.data_ptr()
+            _core.nl_prep_small(N, pos.data_ptr(), safe.data_ptr(), tab_t.data_ptr(), total_bins, bin_id.data_ptr(),
+                                wrap.data_ptr(), xw.data_ptr(), order.data_ptr(), bin_start.data_ptr(), sp_, stream)
+            common = (N, pos.data_ptr(), safe.data_ptr(), tab_t.data_ptr(), bin_id.data_ptr(), wrap.data_ptr(),
+                      xw.data_ptr(), order.data_ptr(), bin_start.data_ptr(), float(cutoff), bool(self_interaction))
+            dummy = counts.data_ptr()
+            _core.nl_pairs(False, *common, dummy, dummy, dummy, dummy, sp_, sp_ + 16, stream, int(receiver_limit))
+            _core.nl_scan(N, counts.data_ptr(), starts.data_ptr(), sp_, stream)
+            st = status.cpu().numpy()  # (one synchronisation)
+            _nl_raise(int(st[0]), int(st[2]), N)
+            n_edges = int(st[1])
+            snd = torch.empty(n_edges, dtype=torch.int32, device=dev)
+            rcv = torch.empty(n_edges, dtype=torch.int32, device=dev)
+            shift = torch.empty((n_edges, 3), dtype=torch.int32, device=dev)
+            if n_edges:
+                _core.nl_pairs(True, *common, starts.data_ptr(), snd.data_ptr(), rcv.data_ptr(), shift.data_ptr(),
+                               sp_, sp_ + 16, stream, int(receiver_limit))
+            return snd, rcv, shift
+        # assign atoms to bins, sort them (stable, so the order inside a bin is the atom order)
+        bin_id = torch.empty(N, dtype=torch.int64, device=dev)
+        wrap = torch.empty((N, 3), dtype=torch.int32, device=dev)
+        xw = torch.empty((N, 3), dtype=torch.float64, device=dev)
+        err = torch.zeros(1, dtype=torch.int32, device=dev)
+        bad = torch.full((1,), 1 << 62, dtype=torch.int64, device=dev)
+        _core.nl_assign(N, pos.data_ptr(), safe.data_ptr(), tab_t.data_ptr(), bin_id.data_ptr(),
+                        wrap.data_ptr(), xw.data_ptr(), err.data_ptr(), stream)
+        order = torch.argsort(bin_id, stable=True)
+        bin_start = torch.searchsorted(bin_id[order], torch.arange(total_bins + 1, dtype=torch.int64, device=dev))
+        counts = torch.empty(N, dtype=torch.int64, device=dev)
+        dummy = counts.data_ptr()
+        common = (N, pos.data_ptr(), safe.data_ptr(), tab_t.data_ptr(), bin_id.data_ptr(), wrap.data_ptr(),
+                  xw.data_ptr(), order.data_ptr(), bin_start.data_ptr(), float(cutoff), bool(self_interaction))
+        _core.nl_pairs(False, *common, counts.data_ptr(), dummy, dummy, dummy, err.data_ptr(), bad.data_ptr(), stream,
+                       int(receiver_limit))
+        offsets = torch.cumsum(counts, 0)
+        parts = [err[0].to(torch.int64), offsets[-1], bad[0]] + ([] if bad_sys is None else [bad_sys.to(torch.int64)])
+        status = torch.stack(parts).cpu().numpy()
+        flags, n_edges, bad_pair = int(status[0]), int(status[1]), int(status[2])  # (one synchronisation)
+        if len(status) > 3 and status[3]:
+            raise ValueError("neighbour list: system_idx must be in [0, number of cells)")
+        if flags & 1:
+            raise RuntimeError("neighbour list: nonfinite position")
+        if flags & 2:
+            raise RuntimeError("neighbour list: periodic wrap count exceeds int32 range")
+        if flags & 16:
+            raise RuntimeError("neighbour list: nonfinite wrapped or image position")
+        if flags & 4:
+            raise RuntimeError(f"neighbour list: coincident atoms {bad_pair // N} and {bad_pair % N}")
+        if flags & 8:
+            raise RuntimeError("neighbour list: image shift exceeds int32 range")
+        if callable(counts_only):  # decided from the edge count, which only the count pass knows
+            counts_only = bool(counts_only(n_edges)) and cells is not None
+        counts_only = bool(counts_only) and n_edges > 0
+        if counts_only:
+            if cells is None:
+                raise ValueError("counts_only needs a cells dict")
+            extra = {}
+            if 0 <= receiver_limit < N:
+                # A domain: the pass above counted each atom's neighbours below the limit, its edges as a
+                # sender. A receiver's edges come from all its neighbours (the pair test is symmetric), so count again
+                # without the limit: owned atoms receive that many, ghosts none, and an owned atom with neighbours
+                # past the limit has a ghost sender (a boundary row). The edge count is the same sum either way.
+                full = torch.empty_like(counts)
+                _core.nl_pairs(False, *common, full.data_ptr(), dummy, dummy, dummy, err.data_ptr(), bad.data_ptr(),
+                               stream, -1)
+                lim = int(receiver_limit)
+                ghost = full - counts
+                full[lim:] = 0
+                ghost[lim:] = 0
+                counts, extra = full, dict(ghost_counts=ghost)
+            cells.update(tab=tab_t, bin_id=bin_id, wrap=wrap, xw=xw, order=order, bin_start=bin_start, system=safe,
+                         cutoff=float(cutoff), self_interaction=bool(self_interaction), n_systems=S, counts=counts,
+                         n_edges=n_edges, **extra)
+            return None, None, None
+        snd = torch.empty(n_edges, dtype=torch.int32, device=dev)
+        rcv = torch.empty(n_edges, dtype=torch.int32, device=dev)
+        shift = torch.empty((n_edges, 3), dtype=torch.int32, device=dev)
+        if n_edges:
+            starts = offsets - counts
+            _core.nl_pairs(True, *common, starts.data_ptr(), snd.data_ptr(), rcv.data_ptr(), shift.data_ptr(),
+                           err.data_ptr(), bad.data_ptr(), stream, int(receiver_limit))
+        if cells is not None:
+            cells.update(tab=tab_t, bin_id=bin_id, wrap=wrap, xw=xw, order=order, bin_start=bin_start, system=safe,
+                         cutoff=float(cutoff), self_interaction=bool(self_interaction), n_systems=S)
+        return snd, rcv, shift
+
+
+def cuda_neighbor_list(positions, cell, pbc, cutoff, system_idx, self_interaction: bool = False):
+    """Batched neighbour list on the GPU, with the signature of torch-sim's neighbour lists.
+
+    A cell list with half-cutoff bins along the lattice directions; the systems of a batch may be in
+    any order and have different cells. It is deterministic (same inputs give the same edges in the
+    same order) and works for periodic, partially periodic and non-periodic systems, including cells
+    shorter than the cutoff. Pass it as ``TorchSimModel(..., neighbor_list_fn=cuda_neighbor_list)``.
+
+    Parameters
+    ----------
+    positions : torch.Tensor
+        Atomic positions ``(N, 3)`` on a CUDA device (any float dtype; evaluated in float64).
+    cell : torch.Tensor
+        Row-vector cells ``(S, 3, 3)`` or ``(3, 3)``. Ignored (may be zero) for a system without
+        periodic directions.
+    pbc : torch.Tensor or sequence of bool
+        Periodic flags ``(3,)`` (all systems) or ``(S, 3)``.
+    cutoff : float or torch.Tensor
+        Neighbour cutoff in the units of ``positions``; pairs with ``|d| < cutoff`` are listed.
+    system_idx : torch.Tensor
+        System of every atom ``(N,)``, values in ``[0, S)``, in any order. Atoms of different systems
+        are never paired.
+    self_interaction : bool, optional
+        Also list each atom paired with itself (zero shift). Periodic self-images are always listed.
+
+    Returns
+    -------
+    mapping : torch.Tensor
+        ``(2, E)`` int64: sender ``mapping[0]`` and receiver ``mapping[1]`` of each edge. Both
+        directions of every pair are listed.
+    system_mapping : torch.Tensor
+        ``(E,)`` int64: system of each edge.
+    shifts_idx : torch.Tensor
+        ``(E, 3)`` int64 integer lattice shifts: the edge vector is
+        ``positions[mapping[1]] - positions[mapping[0]] + shifts_idx @ cell[system]``.
+
+    Raises
+    ------
+    RuntimeError
+        If turbomace was built without CUDA, the cutoff is not finite and positive, a cell or position
+        is not finite, a periodic cell is singular, two atoms coincide exactly (also across a periodic
+        image), or a periodic wrap or image shift does not fit into int32.
+    torch.cuda.OutOfMemoryError
+        If the GPU runs out of memory (also for allocations inside the native search).
+    ValueError
+        If the shapes are wrong, ``positions`` is not on a CUDA device or ``system_idx`` is out of range.
+    """
+    import torch
+
+    pos, cell_np, pbc_arr, sysidx = _cuda_nl_args(positions, cell, pbc, system_idx)
+    snd, rcv, shift = _cuda_nl_core(pos, cell_np, pbc_arr, float(cutoff), sysidx, bool(self_interaction))
+    mapping = torch.stack([snd, rcv]).to(torch.int64)
+    return mapping, sysidx[mapping[0]], shift.to(torch.int64)
+
+
+def _cuda_nl_args(positions, cell, pbc, system_idx):
+    """Checked ``(pos float64, cell (S,3,3) numpy, pbc (S,3) numpy, system int64)`` for the GPU search."""
+    import torch
+
+    if not torch.is_tensor(positions) or not positions.is_cuda:
+        raise ValueError("positions must be a CUDA tensor")
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError("positions must have shape (N, 3)")
+    dev = positions.device
+    pos = positions.detach().to(torch.float64).contiguous()
+    cell_np, pbc_arr = _nl_cell_pbc(cell, pbc, cpu_first=False)  # float64 on the device, then the host copy
+    sysidx = system_idx.detach().to(device=dev, dtype=torch.int64).contiguous()
+    if sysidx.shape != (pos.shape[0],):
+        raise ValueError("system_idx must have shape (N,)")
+    return pos, cell_np, pbc_arr, sysidx
+
+
+def _cuda_nl_numpy(atoms, cutoff: float):
+    """``(i, j, S)`` numpy arrays of one ``ase.Atoms`` from the GPU list (the ``"cuda"`` backend)."""
+    import torch
+
+    pos = torch.as_tensor(np.ascontiguousarray(atoms.positions, dtype=np.float64), device="cuda")
+    cell = np.asarray(atoms.cell.array, dtype=np.float64)[None]
+    pbc = np.asarray(atoms.pbc, dtype=bool)[None]
+    sysidx = torch.zeros(len(atoms), dtype=torch.int64, device="cuda")
+    snd, rcv, shift = _cuda_nl_core(pos, cell, pbc, float(cutoff), sysidx)
+    return (snd.cpu().numpy().astype(np.int64), rcv.cpu().numpy().astype(np.int64),
+            shift.cpu().numpy().astype(np.float64))
+
+
+# ------------------------------------------------------------------ Metal (Apple GPU) cell-list search
+_METAL_SEARCH = {}
+
+
+def _metal_search():
+    """The process's ``_core.MetalNeighborSearch`` (its buffers are reused from search to search)."""
+    from . import _core
+
+    if not getattr(_core, "has_metal", False) or not hasattr(_core, "MetalNeighborSearch"):
+        raise RuntimeError("turbomace was built without the Metal device graph (macOS Metal backend)")
+    if "search" not in _METAL_SEARCH:
+        import atexit
+
+        _METAL_SEARCH["search"] = _core.MetalNeighborSearch(0)
+        atexit.register(_METAL_SEARCH.clear)  # released before the extension is torn down
+    return _METAL_SEARCH["search"]
+
+
+def _metal_table(pos_h, cell_np, pbc_np, cutoff: float, sys_h):
+    """``(tab, total_bins)``: the host bin table of the Metal search, as :func:`_cuda_nl_search` builds it (frames,
+    inverse cells, the atoms' extent along non-periodic axes, :func:`_nl_table`). ``pos_h`` (N, 3) and ``sys_h`` (N,)
+    are host arrays (``pos_h`` may be ``None`` when every axis is periodic), ``cell_np`` (S, 3, 3), ``pbc_np``
+    (S, 3) bool."""
+    _check_cutoff(cutoff)
+    S, N = int(cell_np.shape[0]), int(sys_h.shape[0])
+    _check_cells(cell_np, N)
+    frame, cinv = _search_frames(cell_np, pbc_np)
+    if sys_h.size and (sys_h.min() < 0 or sys_h.max() >= S):
+        raise ValueError("neighbour list: system_idx must be in [0, number of cells)")
+    used = np.bincount(sys_h, minlength=S)[:S] > 0
+    if pbc_np.all():  # every axis wraps into [0, 1): nothing to learn from the positions
+        fmin = fmax = np.zeros((S, 3))
+    else:  # non-periodic axes are binned over the extent of the atoms
+        with np.errstate(over="ignore", invalid="ignore"):
+            f = np.einsum("ni,nij->nj", np.asarray(pos_h, dtype=np.float64), cinv[sys_h])
+        if not np.isfinite(f).all():
+            raise RuntimeError("neighbour list: nonfinite position")
+        fmin, fmax = np.full((S, 3), np.inf), np.full((S, 3), -np.inf)
+        np.minimum.at(fmin, sys_h, f)
+        np.maximum.at(fmax, sys_h, f)
+    return _nl_table(frame, cinv, pbc_np, fmin, fmax, used, cutoff, N)
+
+
+def _metal_search_args(pos, cell_np, pbc_np, cutoff: float, sysidx):
+    """``(N, S, total_bins, positions, system, table)`` of one Metal search: positions as the engine reads them (a
+    ``(buffer, offset)`` pair of a float32 MPS tensor, after ``torch.mps.synchronize()``, or a float64 host array),
+    the system index and the bin table as host arrays."""
+    import torch
+
+    N, S = int(pos.shape[0]), int(cell_np.shape[0])
+    sys_h = np.ascontiguousarray(sysidx.detach().cpu().numpy() if torch.is_tensor(sysidx) else sysidx,
+                                 dtype=np.int32)
+    if pos.device.type == "mps":
+        pos = pos.detach()
+        if pos.dtype != torch.float32 or not pos.is_contiguous():
+            pos = pos.to(torch.float32).contiguous()
+        torch.mps.synchronize()  # the search reads the buffer in place
+        ref = (pos.untyped_storage().data_ptr(), pos.storage_offset() * pos.element_size())
+        pos_h = None if bool(pbc_np.all()) else pos.cpu().numpy()
+    else:
+        ref = np.ascontiguousarray(pos.detach().cpu().numpy(), dtype=np.float64)
+        pos_h = ref
+    tab, total_bins = _metal_table(pos_h, cell_np, pbc_np, float(cutoff), sys_h)
+    return N, S, int(total_bins), ref, sys_h, tab.view(np.uint8), pos  # (pos keeps the float32 copy alive)
+
+
+def _metal_nl_search(pos, cell_np, pbc_np, cutoff: float, sysidx, self_interaction: bool = False):
+    """Cell-list neighbour search on the Apple GPU. Returns ``(snd, rcv, shift)`` int32 tensors on ``pos``'s device
+    (``mps``, or the CPU for host positions), receivers in input atom order; the edge ``k`` runs from ``snd[k]`` to
+    ``rcv[k]`` with the vector ``pos[rcv] - pos[snd] + shift @ cell``.
+
+    ``pos`` is an ``(N, 3)`` tensor: float32 on ``mps`` (read in place) or a float64 CPU tensor (rounded to
+    float32: Apple GPUs have no float64); ``cell_np`` (S, 3, 3) and ``pbc_np`` (S, 3) host numpy arrays, ``sysidx``
+    the system of every atom. The pair test is ``|pos[r] - pos[s] + n @ cell| < cutoff`` in float32, the geometry
+    the Metal engine evaluates, so pairs within about a float32 rounding of the cutoff may differ from the float64
+    host list (such edges carry no weight in the model).
+    """
+    import torch
+
+    if int(pos.shape[0]) == 0:
+        dev = pos.device
+        return (torch.empty(0, dtype=torch.int32, device=dev), torch.empty(0, dtype=torch.int32, device=dev),
+                torch.empty((0, 3), dtype=torch.int32, device=dev))
+    N, S, total_bins, ref, sys_h, tab, _pos = _metal_search_args(pos, cell_np, pbc_np, cutoff, sysidx)
+    nl = _metal_search()
+    E = nl.count(N, S, total_bins, ref, sys_h, tab, float(cutoff), bool(self_interaction))
+    dev = pos.device
+    snd = torch.empty(E, dtype=torch.int32, device=dev)
+    rcv = torch.empty(E, dtype=torch.int32, device=dev)
+    shift = torch.empty((E, 3), dtype=torch.int32, device=dev)
+    if E:
+        if dev.type == "mps":
+            torch.mps.synchronize()  # the outputs' allocations, before the search writes into them
+            r = lambda t: (t.untyped_storage().data_ptr(), t.storage_offset() * t.element_size())  # noqa: E731
+            nl.fill(r(snd), r(rcv), r(shift))
+        else:
+            nl.fill_host(snd.numpy(), rcv.numpy(), shift.numpy())
+    return snd, rcv, shift
+
+
+def metal_neighbor_list(positions, cell, pbc, cutoff, system_idx, self_interaction: bool = False):
+    """Batched neighbour list on the Apple GPU (Metal), with the signature of torch-sim's neighbour lists and
+    of :func:`cuda_neighbor_list`.
+
+    The same cell list as the CUDA search (half-cutoff bins along the lattice directions, any cells, partially
+    periodic systems, cells shorter than the cutoff), deterministic, in float32 (see :func:`_metal_nl_search`).
+    ``positions`` is float32 on ``mps`` or a CPU tensor; the outputs live on its device.
+
+    Returns
+    -------
+    mapping : torch.Tensor
+        ``(2, E)`` int64: sender ``mapping[0]`` and receiver ``mapping[1]``; both directions of every pair.
+    system_mapping : torch.Tensor
+        ``(E,)`` int64: system of each edge.
+    shifts_idx : torch.Tensor
+        ``(E, 3)`` int64 integer lattice shifts: the edge vector is
+        ``positions[mapping[1]] - positions[mapping[0]] + shifts_idx @ cell[system]``.
+    """
+    import torch
+
+    if not torch.is_tensor(positions) or positions.device.type not in ("mps", "cpu"):
+        raise ValueError("positions must be an mps or CPU tensor")
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError("positions must have shape (N, 3)")
+    cell_np, pbc_arr = _nl_cell_pbc(cell, pbc, cpu_first=True)
+    sysidx = system_idx.detach().cpu().to(torch.int64)
+    if sysidx.shape != (positions.shape[0],):
+        raise ValueError("system_idx must have shape (N,)")
+    snd, rcv, shift = _metal_nl_search(positions, cell_np, pbc_arr, float(cutoff), sysidx, bool(self_interaction))
+    mapping = torch.stack([snd, rcv]).to(torch.int64)
+    dev = positions.device
+    return mapping, sysidx.to(dev)[mapping[0]], shift.to(torch.int64)
+
+
+def skin_reference(pos, cell, pbc, system, cache=None, host=None, tab=None):
+    """Reference data for the Verlet-skin rule, taken when a neighbour list is built (torch tensors).
+
+    Parameters
+    ----------
+    pos : torch.Tensor
+        Positions ``(N, 3)``, float64.
+    cell : torch.Tensor
+        Row-vector cells ``(S, 3, 3)``, float64.
+    pbc : torch.Tensor
+        Periodic flags ``(3,)`` or ``(S, 3)``.
+    system : torch.Tensor
+        System of every atom ``(N,)``, int64.
+
+    Returns
+    -------
+    dict
+        ``mode`` is ``"strain"`` (periodic and every cell invertible: the strain bound applies),
+        ``"free"`` (nothing periodic: the cell is irrelevant) or ``"cell_must_match"`` (periodic
+        with a singular cell: any cell change rebuilds). ``pos`` and ``cell`` are copies, ``cinv``
+        the inverse cells and ``frac`` the fractional positions (``None`` unless ``"strain"``).
+        Building it synchronises with the device a few times; it is meant for rebuild steps only.
+
+    ``host``: ``(cell, pbc[, lin])``: float64 ``(S, 3, 3)`` and bool ``(S, 3)`` numpy copies of ``cell`` and ``pbc``, which
+    the caller already holds (the drivers' rebuilds). The determinants and inverses are then taken on the host
+    with stacked LAPACK calls (as the neighbour search does) and uploaded: no device synchronisation and two copies and
+    one ``einsum`` instead of about 37 small launches. The inverses round differently from ``torch.linalg.inv_ex``,
+    so the skin bound (and a rebuild decision at an exact tie) can differ at rounding level; ``TM_SKIN_HOST=0`` keeps
+    the device path (A/B). ``lin`` (``_host_cell_lin`` of the cells) is shared with the search when given.
+    ``tab``: the search's bin table of this rebuild (``batched_neighbor_list(..., ws=)`` leaves it in
+    ``ws["tab_out"]``); see :func:`_skin_reference_host`. With ``cache``, a periodic reference keeps no copy of the
+    positions either (``TM_SKIN_TABLE=0``: it does).
+    """
+    import torch
+
+    if cache is not None and "ref" in cache and cache["system"] is system:
+        mode, cell_c, cinv = cache["ref"]
+        keep_pos = mode != "strain" or env_off("TM_SKIN_TABLE")  # (the strain rule reads frac)
+        out = {"pos": pos.clone() if keep_pos else None, "cell": cell_c, "system": system, "cinv": cinv, "frac": None,
+               "mode": mode}
+        if mode == "strain":
+            out["frac"] = torch.einsum("ni,nij->nj", pos, cinv[system])
+        return out
+    if host is not None and not env_off("TM_SKIN_HOST"):
+        out = _skin_reference_host(pos, cell, system, *host, tab=tab)
+    else:
+        out = _skin_reference(pos, cell, pbc, system)
+    if cache is not None:
+        cache["ref"], cache["system"] = (out["mode"], out["cell"], out["cinv"]), system
+    return out
+
+
+def _host_cell_lin(cell_h):
+    """``(det, cinv)`` of host cells ``(S, 3, 3)`` with stacked LAPACK calls; ``cinv`` is ``None`` when one is exactly
+    singular. Shared by the search and the skin reference of a rebuild."""
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        det = np.linalg.det(cell_h)
+        try:
+            cinv = np.linalg.inv(cell_h)
+        except np.linalg.LinAlgError:
+            cinv = None
+    return det, cinv
+
+
+def _skin_reference_host(pos, cell, system, cell_h, pbc_h, lin=None, tab=None):
+    """:func:`_skin_reference` with the decisions and inverses taken from host copies of the cells (same modes);
+    ``lin``: :func:`_host_cell_lin` of ``cell_h`` when the caller has it.
+
+    ``tab``: the neighbour search's bin table on the device (``_NLSYS`` rows), uploaded by the search of this rebuild
+    from the same host cells and inverses (round 2). When every system is periodic its rows hold exactly ``cell``
+    and the inverses of ``lin``, so the reference keeps views of them: no copy of the positions or the cells and no
+    upload of the inverses, only the ``einsum`` of the fractional positions. The values are those of the other path bit
+    for bit; ``pos`` is ``None`` then (the strain rule does not read it). ``TM_SKIN_TABLE=0`` copies as before (A/B)."""
+    import torch
+
+    S = cell_h.shape[0]
+    if (tab is not None and S and pos.shape[0] and lin is not None and lin[1] is not None
+            and not env_off("TM_SKIN_TABLE") and not env_off("TM_NL_PREP")
+            and bool(np.asarray(pbc_h).all()) and tab.device == cell.device and cell.dtype == torch.float64
+            and tuple(cell.shape) == (S, 3, 3) and tab.dtype == torch.uint8 and tab.numel() == S * _NLSYS.itemsize):
+        det, cinv = lin
+        with np.errstate(invalid="ignore"):
+            ok = bool(np.isfinite(cinv).all() and np.abs(det).min() > 1e-12)
+        if ok:
+            rows = tab.view(torch.float64).view(S, _NLSYS.itemsize // 8)
+            cell_v = rows[:, 0:9].unflatten(1, (3, 3))  # the frames: the cells themselves, all systems being periodic
+            cinv_v = rows[:, 9:18].unflatten(1, (3, 3))
+            return {"pos": None, "cell": cell_v, "system": system, "cinv": cinv_v, "mode": "strain",
+                    "frac": torch.einsum("ni,nij->nj", pos, cinv_v[system])}
+    out = {"pos": pos.clone(), "cell": cell.clone(), "system": system, "cinv": None, "frac": None}
+    periodic = bool(np.asarray(pbc_h).any())
+    if not S:
+        return dict(out, mode="free") if not periodic or not pos.shape[0] else dict(out, mode="cell_must_match")
+    if not periodic:
+        return dict(out, mode="free")
+    det, cinv = lin if lin is not None else _host_cell_lin(cell_h)
+    with np.errstate(invalid="ignore"):
+        bad = cinv is None or not (np.isfinite(cinv).all() and np.abs(det).min() > 1e-12)
+    if pos.shape[0] and bad:
+        return dict(out, mode="cell_must_match")
+    if cinv is None:  # no atoms and a singular cell: the device path's result (rare)
+        return _skin_reference(pos, cell, torch.as_tensor(pbc_h), system)
+    cinv_t = torch.from_numpy(np.ascontiguousarray(cinv)).to(device=cell.device, dtype=cell.dtype)
+    return dict(out, mode="strain", cinv=cinv_t, frac=torch.einsum("ni,nij->nj", pos, cinv_t[system]))
+
+
+def _skin_reference(pos, cell, pbc, system):
+    import torch
+
+    out = {"pos": pos.clone(), "cell": cell.clone(), "system": system, "cinv": None, "frac": None}
+    if env_off("TM_NL_PREP"):  # A/B: one host read per decision
+        if not bool(torch.as_tensor(pbc).any()):
+            return dict(out, mode="free")
+        det = torch.linalg.det(cell).abs()
+        cinv, info = torch.linalg.inv_ex(cell)
+        if (pos.shape[0] and (not bool((info == 0).all()) or not bool(torch.isfinite(cinv).all())
+                              or float(det.min()) <= 1e-12)):
+            return dict(out, mode="cell_must_match")
+        if not cell.shape[0]:
+            return dict(out, mode="free")
+        return dict(out, mode="strain", cinv=cinv, frac=torch.einsum("ni,nij->nj", pos, cinv[system]))
+    periodic = torch.as_tensor(pbc).any()
+    if not cell.shape[0]:
+        return dict(out, mode="free") if not bool(periodic) or not pos.shape[0] else dict(out, mode="cell_must_match")
+    det = torch.linalg.det(cell).abs()
+    cinv, info = torch.linalg.inv_ex(cell)
+    # one host read for both decisions (each bool() of a device tensor is a synchronisation)
+    bad = (info != 0).any() | ~torch.isfinite(cinv).all() | (det.min() <= 1e-12)
+    periodic_h, bad_h = torch.stack([periodic.to(bad.device), bad]).tolist()
+    if not periodic_h:
+        return dict(out, mode="free")
+    if pos.shape[0] and bad_h:
+        return dict(out, mode="cell_must_match")
+    return dict(out, mode="strain", cinv=cinv, frac=torch.einsum("ni,nij->nj", pos, cinv[system]))
+
+
+def skin_bound(pos, cell, ref, list_cutoff: float, fixed_cell: bool = False):
+    """Largest amount by which a pair left out of a neighbour list can have closed (0-d tensor).
+
+    Every pair that was not in the list had a length of at least ``list_cutoff`` (the model cutoff
+    plus the skin) when ``ref`` was taken (:func:`skin_reference`). Its vector has changed by at
+    most ``eps |d0| + 2u``, with ``u`` the largest displacement relative to the affinely deformed
+    reference positions (``x - f0 C``) and ``eps = ||C0^-1 (C - C0)||_F`` the strain (the Frobenius
+    norm bounds the spectral one). The list is still complete for the model cutoff while
+    ``skin_bound(...) < skin``. Without periodic directions the bound is ``2 max|x - x0|``; with a
+    periodic singular cell any cell change gives ``inf``. NaN inputs give NaN, which never passes
+    ``< skin``. The same rule, on the host, is :class:`SkinGraphBuilder`.
+
+    Computed on the device of ``pos`` without synchronising. ``fixed_cell=True`` promises that ``cell`` is the
+    one ``ref`` was taken with for as long as ``ref`` is used: the affine reference positions and the strain term
+    are then evaluated once and kept in ``ref`` (the same values, so the same bound bit for bit, from about a
+    third of the kernel launches; the MD and relaxation drivers' per-step check).
+    """
+    import torch
+
+    mode = ref["mode"]
+    if pos.shape[0] == 0:
+        return torch.zeros((), dtype=pos.dtype, device=pos.device)
+    if mode == "strain" and fixed_cell:
+        fixed = ref.get("fixed")
+        if fixed is None:
+            affine = torch.einsum("ni,nij->nj", ref["frac"], cell[ref["system"]])
+            eps = torch.linalg.matrix_norm(torch.matmul(ref["cinv"], cell - ref["cell"])).amax()
+            fixed = ref["fixed"] = (affine, eps * list_cutoff, list_cutoff)
+        if fixed[2] == list_cutoff:
+            u = torch.linalg.vector_norm(pos - fixed[0], dim=-1).amax()
+            return 2.0 * u + fixed[1]
+    if mode == "strain":
+        affine = torch.einsum("ni,nij->nj", ref["frac"], cell[ref["system"]])
+        u = torch.linalg.vector_norm(pos - affine, dim=-1).amax()
+        eps = torch.linalg.matrix_norm(torch.matmul(ref["cinv"], cell - ref["cell"])).amax()
+        return 2.0 * u + eps * list_cutoff
+    bound = 2.0 * torch.linalg.vector_norm(pos - ref["pos"], dim=-1).amax()
+    if mode == "cell_must_match":
+        bound = torch.where((cell != ref["cell"]).any(), torch.full_like(bound, float("inf")), bound)
+    return bound
+
+
+def image_shifts(shifts_idx, cell, esys, chunk: int = 1 << 22):
+    """Cartesian image shifts ``shifts_idx[e] @ cell[esys[e]]`` of every edge, float64 ``(E, 3)``.
+
+    Evaluated in chunks of ``chunk`` edges so that the per-edge cell gather never needs more than about
+    ``72 * chunk`` bytes (all edges at once is 72 bytes per edge, 15 GiB for 3M atoms of an oxide).
+    ``shifts_idx`` may be the int32 indices of ``batched_neighbor_list(..., compact=True)``.
+    """
+    import torch
+
+    out = torch.empty((shifts_idx.shape[0], 3), dtype=torch.float64, device=shifts_idx.device)
+    for a in range(0, shifts_idx.shape[0], chunk):
+        b = min(a + chunk, shifts_idx.shape[0])
+        # integer shifts convert to float64 exactly, so int32 (compact) and float64 indices agree bit for bit
+        out[a:b] = torch.einsum("ej,ejk->ek", shifts_idx[a:b].to(cell.dtype), cell[esys[a:b].long()])
+    return out
+
+
+def batched_neighbor_list(positions, cell, pbc, cutoff: float, system_idx, n_systems: int, compact: bool = False,
+                          cells=None, receiver_limit: int = -1, with_system: bool = True,
+                          counts_only: bool = False, prep=None, trusted_system: bool = False, lin=None,
+                          host_extent=None, ws=None):
+    """Full neighbour list of a batch of systems with TurboMACE's own lists.
+
+    On CUDA tensors this is :func:`cuda_neighbor_list`; on the CPU the native C++ list is called once
+    per system. The edge vector is ``positions[receiver] - positions[sender] + shifts_idx @ cell[sys]``.
+
+    Parameters
+    ----------
+    positions : torch.Tensor
+        ``(N, 3)`` float64.
+    cell : torch.Tensor
+        ``(S, 3, 3)`` float64 row-vector cells.
+    pbc : torch.Tensor
+        ``(S, 3)`` bool.
+    cutoff : float
+        List cutoff (model cutoff plus skin).
+    system_idx : torch.Tensor
+        ``(N,)`` int64 system of every atom.
+    n_systems : int
+        Number of systems ``S`` (host integer).
+    cells : dict, optional
+        CUDA with ``compact``: filled with the cell list of the search (for ``engine.regen_edges``).
+    receiver_limit : int, optional
+        CUDA with ``compact``: keep only edges whose receiver index is below it (a domain's owned atoms
+        first, ghosts after them); default all.
+    counts_only : bool, optional
+        CUDA with ``compact`` and ``cells``: only count each atom's neighbours (no edge arrays, no fill pass); returns
+        four ``None`` and puts the degrees in ``cells["counts"]`` (see ``_cuda_nl_search``).
+    with_system : bool, optional
+        With ``compact`` on CUDA, ``False`` skips the per-edge system array (4 bytes per edge) and returns ``None``
+        in its place (callers that give the engine only senders, receivers and image indices).
+    compact : bool, optional
+        On CUDA, return ``edge_system`` and ``shifts_idx`` as the int32 arrays of the native search
+        instead of int64 / float64 (12 instead of 32 bytes per edge, and no wide temporaries: about
+        100 bytes per edge at peak otherwise). :func:`image_shifts` accepts either.
+    prep : dict, optional
+        With ``compact`` on CUDA: a dict the caller keeps between searches of the *same* cells, periodicity and
+        ``system_idx`` (the MD driver's fixed-cell rebuilds). The host-side preparation of the search (cell
+        checks, inverse cells, the bin tables, the clamped system index) is done once and kept in it; the edges are
+        those of a search without it.
+    host_extent : tuple, optional
+        With ``compact`` on CUDA: ``(positions, counts)`` as host NumPy arrays, the atoms grouped by system in
+        order. A structure with a non-periodic axis then takes the extent of its atoms from them instead of
+        reading it on the device (same edges; see ``_host_extent``).
+    ws : dict, optional
+        With ``compact`` on CUDA: receives the search's uploaded bin table as ``ws["tab_out"]``
+        (see ``_cuda_nl_search``).
+
+    Returns
+    -------
+    sender, receiver : torch.Tensor
+        ``(E,)`` int32.
+    edge_system : torch.Tensor
+        ``(E,)`` int64 (int32 with ``compact`` on CUDA).
+    shifts_idx : torch.Tensor
+        ``(E, 3)`` float64 integer image shifts (int32 with ``compact`` on CUDA).
+
+    On ``mps`` tensors (a float32 Metal batch) the search runs on the Apple GPU (:func:`metal_neighbor_list`) and
+    returns int32 ``edge_system`` and ``shifts_idx`` on the device, as ``compact`` on CUDA.
+    """
+    import torch
+
+    dev = positions.device
+    if dev.type == "cuda" and compact:
+        if prep is not None and "args" in prep and prep["args"][0].data_ptr() == positions.data_ptr():
+            pos, cell_np, pbc_arr, sysidx = prep["args"]
+        else:
+            pos, cell_np, pbc_arr, sysidx = _cuda_nl_args(positions, cell, pbc, system_idx)
+            if prep is not None:
+                prep.clear()
+                prep["args"] = (pos, cell_np, pbc_arr, sysidx)
+        snd, rcv, shift = _cuda_nl_core(pos, cell_np, pbc_arr, float(cutoff), sysidx, cells=cells,
+                                        receiver_limit=receiver_limit, counts_only=counts_only, prep=prep,
+                                        trusted_system=trusted_system, lin=lin, host_extent=host_extent, ws=ws)
+        if cells is not None:
+            cells["positions"] = pos
+        del pos
+        if snd is None:  # counts-only: the degrees are in cells["counts"]
+            return None, None, None, None
+        return snd, rcv, (sysidx.to(torch.int32).index_select(0, snd) if with_system else None), shift
+    if dev.type == "mps":  # the Metal search: int32 outputs on the device (no float64 there)
+        cell_np = np.ascontiguousarray(cell.detach().cpu().to(torch.float64).numpy() if torch.is_tensor(cell)
+                                       else np.asarray(cell, dtype=np.float64)).reshape(-1, 3, 3)
+        pbc_np = np.asarray(torch.as_tensor(pbc).cpu().numpy(), dtype=bool).reshape(-1, 3)
+        if pbc_np.shape[0] == 1 and n_systems != 1:
+            pbc_np = np.repeat(pbc_np, n_systems, axis=0)
+        sysidx = system_idx.detach().cpu().to(torch.int64)
+        snd, rcv, shift = _metal_nl_search(positions, cell_np[:n_systems], pbc_np[:n_systems], float(cutoff), sysidx)
+        esys = sysidx.to(torch.int32).index_select(0, snd.cpu().long()).to(dev) if with_system else None
+        return snd, rcv, esys, shift
+    if dev.type == "cuda":
+        mapping, sys_map, shifts_idx = cuda_neighbor_list(positions, cell, pbc, cutoff, system_idx)
+        return (mapping[0].to(torch.int32).contiguous(), mapping[1].to(torch.int32).contiguous(),
+                sys_map, shifts_idx.to(torch.float64))
+    from . import _core
+
+    pos = positions.detach().cpu().numpy()
+    cells = cell.detach().cpu().numpy()
+    pbcs = torch.as_tensor(pbc).cpu().numpy().reshape(-1, 3)
+    if pbcs.shape[0] == 1 and n_systems != 1:
+        pbcs = np.repeat(pbcs, n_systems, axis=0)
+    sysi = system_idx.detach().cpu().numpy()
+    order = np.argsort(sysi, kind="stable")
+    bounds = np.searchsorted(sysi[order], np.arange(n_systems + 1))
+    if (not env_off("TM_NL_PAR") and bounds[-1] > bounds[0] and len(pos) < 2**31
+            and pos.dtype == np.float64 and pos.ndim == 2 and pos.shape[1] == 3
+            and cells.dtype == np.float64 and cells.ndim == 3 and cells.shape[1:] == (3, 3)
+            and cells.shape[0] >= n_systems and pbcs.shape[0] >= n_systems and pbcs.dtype.kind in "bui"):
+        # One native call: systems under 256 atoms are searched in parallel, one per thread. The same
+        # edges in the same order and the same error (the lowest failing system) as the loop below
+        # (TM_NL_PAR=0), which other inputs also take.
+        i, j, S, eoff = _core.neighbor_list_batch(
+            np.ascontiguousarray(pos[order]), np.ascontiguousarray(cells[:n_systems]),
+            np.ascontiguousarray(pbcs[:n_systems] != 0, dtype=np.uint8), float(cutoff),
+            np.ascontiguousarray(bounds, dtype=np.int64))
+        return (torch.from_numpy(order[i].astype(np.int32)), torch.from_numpy(order[j].astype(np.int32)),
+                torch.from_numpy(np.repeat(np.arange(n_systems, dtype=np.int64), np.diff(eoff))),
+                torch.from_numpy(S.astype(np.float64)))
+    snd, rcv, esys, sh = [], [], [], []
+    for s in range(n_systems):
+        idx = order[bounds[s]:bounds[s + 1]]
+        if not len(idx):
+            continue
+        i, j, S = _core.neighbor_list(np.ascontiguousarray(pos[idx]), np.ascontiguousarray(cells[s]),
+                                      [bool(b) for b in pbcs[s]], float(cutoff))
+        i, j = np.asarray(i, dtype=np.int64), np.asarray(j, dtype=np.int64)
+        snd.append(idx[i])
+        rcv.append(idx[j])
+        esys.append(np.full(len(i), s, dtype=np.int64))
+        sh.append(np.asarray(S, dtype=np.float64).reshape(-1, 3))
+    if not snd:
+        e = np.zeros(0, dtype=np.int64)
+        snd, rcv, esys, sh = [e], [e], [e], [np.zeros((0, 3))]
+    return (torch.from_numpy(np.concatenate(snd).astype(np.int32)),
+            torch.from_numpy(np.concatenate(rcv).astype(np.int32)),
+            torch.from_numpy(np.concatenate(esys)),
+            torch.from_numpy(np.concatenate(sh)))
+
+
+def build_graph(atoms_list: Sequence, cutoff: float, species_of: Callable, backend: str = "native",
+                images: bool = False):
+    """Build one batched engine graph for a list of structures.
+
+    Each structure gets a full neighbour list within ``cutoff``; atoms of later structures are
+    offset in the concatenated arrays, so edges never connect different structures. An edge
+    runs from sender ``i`` to receiver ``j`` with vector ``pos[j] - pos[i] + shift``.
+
+    Parameters
+    ----------
+    atoms_list : sequence of ase.Atoms
+        Structures to batch.
+    cutoff : float
+        Neighbour cutoff in Angstrom.
+    species_of : callable
+        Maps an array of atomic numbers to model element indices, for example
+        :meth:`~turbomace.model.TurboMACE.species_of`.
+    backend : str, optional
+        ``"native"`` (default) for the C++ neighbour list, ``"cuda"`` for the GPU cell list
+        (:func:`cuda_neighbor_list`; CUDA build and device required); any other value selects
+        ``vesin``, which must then be installed.
+    images : bool, optional
+        Keep the neighbour list's int32 indices and integer image indices (``Graph.shifts`` is then an
+        int32 ``(E, 3)`` array, to be passed to the engine with the returned ``cells``), instead of forming
+        Cartesian float64 shifts here. For the CPU engine only (``TurboMACE.compute`` sets it there; the
+        engine forms the shifts as ``n . cell``); ignored for ``backend="cuda"``. Default ``False``.
+
+    Returns
+    -------
+    graph : Graph
+        Batched graph with float64 positions and shifts (Angstrom; int32 image indices if ``images``),
+        int32 indices and ``version=-1`` (so the engine rebuilds its cached metadata on every call).
+    cells : list of numpy.ndarray
+        Float64 cell matrix of shape ``(3, 3)`` of each structure.
+    pbcs : list of numpy.ndarray
+        Boolean periodic-boundary flags of shape ``(3,)`` of each structure.
+    """
+    from .model import Graph
+
+    batch = _native_batch_nl(atoms_list, cutoff) if backend == "native" else None
+    if batch is not None:
+        return _build_graph_batch(atoms_list, species_of, images, batch, Graph)
+    if images and backend != "cuda":
+        return _build_graph_images(atoms_list, cutoff, species_of, backend, Graph)
+    pos, sp, sysi, snd, rcv, shifts, cells, pbcs = [], [], [], [], [], [], [], []
+    off = 0
+    for s, at in enumerate(atoms_list):
+        n = len(at)
+        i, j, S = _single_nl(at, cutoff, backend)
+        cell = np.asarray(at.cell.array, dtype=np.float64)
+        # vesin: vector = pos[j] - pos[i] + S @ cell; MACE: vec = pos[recv] - pos[send] + shift
+        # -> receiver = j, sender = i
+        pos.append(np.asarray(at.positions, dtype=np.float64))
+        sp.append(species_of(at.numbers))
+        sysi.append(np.full(n, s, dtype=np.int32))
+        snd.append(i + off)
+        rcv.append(j + off)
+        shifts.append(S @ cell)
+        cells.append(cell)
+        pbcs.append(np.asarray(at.pbc, dtype=bool))
+        off += n
+    g = Graph(
+        positions=np.concatenate(pos), species=np.concatenate(sp), system=np.concatenate(sysi),
+        sender=np.concatenate(snd).astype(np.int32), receiver=np.concatenate(rcv).astype(np.int32),
+        shifts=np.concatenate(shifts), n_systems=len(atoms_list), version=-1)
+    return g, cells, pbcs
+
+
+def _native_batch_nl(atoms_list, cutoff):
+    """The native lists of a batch of two or more structures in one ``_core.neighbor_list_batch`` call.
+
+    Returns ``(positions, cells, i, j, S, edge_offsets)`` (int32 ``i``, ``j`` indexing the concatenated
+    positions, int32 image indices ``S``), or ``None`` when the per-structure loop of :func:`build_graph` should
+    run instead: ``TM_NL_PAR=0``, fewer than two structures, an empty structure, or any error. The batch call
+    returns each structure's ``_core.neighbor_list`` in structure order, so the edges, their order and the image
+    indices are those of the loop; on an error the loop runs again and raises its own error in its own order
+    (the list of an earlier structure, or ``species_of``, may fail first).
+    """
+    if env_off("TM_NL_PAR") or len(atoms_list) < 2:
+        return None
+    try:
+        from . import _core
+
+        counts = np.fromiter((len(at) for at in atoms_list), dtype=np.int64, count=len(atoms_list))
+        if not counts.all():
+            return None
+        pos = np.concatenate([np.asarray(at.positions, dtype=np.float64) for at in atoms_list])
+        cells = np.stack([np.asarray(at.cell.array, dtype=np.float64) for at in atoms_list])
+        pbc = np.array([[bool(b) for b in at.pbc] for at in atoms_list], dtype=np.uint8).reshape(-1, 3)
+        off = np.zeros(len(atoms_list) + 1, dtype=np.int64)
+        np.cumsum(counts, out=off[1:])
+        i, j, S, eoff = _core.neighbor_list_batch(pos, cells, pbc, float(cutoff), off)
+    except Exception:  # noqa: BLE001 - the loop reproduces the error, in its own order
+        return None
+    return pos, cells, i, j, np.asarray(S).reshape(-1, 3), eoff
+
+
+def _build_graph_batch(atoms_list, species_of, images, batch, Graph):
+    """:func:`build_graph` from :func:`_native_batch_nl`'s lists: the same arrays as its per-structure loop.
+
+    With ``images`` the int32 indices and image indices go to the graph as they are (the arrays of
+    :func:`_build_graph_images`); otherwise the indices are the same int32 values and each structure's shifts are
+    ``S_s @ cell_s`` on that structure's float64 image indices, the product the loop forms.
+    """
+    pos, cells_arr, i, j, S, eoff = batch
+    sp = np.concatenate([species_of(at.numbers) for at in atoms_list])
+    sysi = np.repeat(np.arange(len(atoms_list), dtype=np.int32), [len(at) for at in atoms_list])
+    cells = [cells_arr[s].copy() for s in range(len(atoms_list))]
+    pbcs = [np.asarray(at.pbc, dtype=bool) for at in atoms_list]
+    if images:
+        shifts = S
+    else:
+        Sf = S.astype(np.float64)
+        shifts = np.concatenate([Sf[eoff[s]:eoff[s + 1]] @ cells[s] for s in range(len(atoms_list))])
+    g = Graph(positions=pos, species=sp, system=sysi, sender=i, receiver=j, shifts=shifts,
+              n_systems=len(atoms_list), version=-1)
+    return g, cells, pbcs
+
+
+def _build_graph_images(atoms_list, cutoff, species_of, backend, Graph):
+    """:func:`build_graph` with ``images=True``: int32 indices and image indices from the list to the engine.
+
+    Each edge array is filled once into its final buffer (no concatenation for one structure); the
+    engine forms the Cartesian shifts from the image indices and the cells.
+    """
+    pos, sp, sysi, cells, pbcs, lists = [], [], [], [], [], []
+    offs = []
+    off = 0
+    for s, at in enumerate(atoms_list):
+        n = len(at)
+        lists.append(_single_nl(at, cutoff, backend, images=True))
+        pos.append(np.asarray(at.positions, dtype=np.float64))
+        sp.append(species_of(at.numbers))
+        sysi.append(np.full(n, s, dtype=np.int32))
+        cells.append(np.asarray(at.cell.array, dtype=np.float64))
+        pbcs.append(np.asarray(at.pbc, dtype=bool))
+        offs.append(off)
+        off += n
+    if len(lists) == 1:
+        snd, rcv, img = lists[0]
+    else:
+        total = sum(len(l[0]) for l in lists)
+        snd, rcv = np.empty(total, dtype=np.int32), np.empty(total, dtype=np.int32)
+        img = np.empty((total, 3), dtype=np.int32)
+        e0 = 0
+        for (i, j, S), o in zip(lists, offs):
+            e1 = e0 + len(i)
+            np.add(i, o, out=snd[e0:e1], casting="unsafe")
+            np.add(j, o, out=rcv[e0:e1], casting="unsafe")
+            img[e0:e1] = S
+            e0 = e1
+    g = Graph(
+        positions=np.concatenate(pos), species=np.concatenate(sp), system=np.concatenate(sysi),
+        sender=snd, receiver=rcv, shifts=img, n_systems=len(atoms_list), version=-1)
+    return g, cells, pbcs
+
+
+# ``skin="auto"``, the default of turbomace.md, turbomace.relax and the ASE calculator. A wider skin means fewer
+# list rebuilds and more pairs in every evaluation. On CUDA an engine call of under about a thousand atoms is limited
+# by its launches, not by its pairs, so the wider skin is nearly free there and saves the rebuilds: with MACE-OMAT-0
+# medium on an A100, 1.0 A against 0.5 A is faster per MD step up to about 1000 atoms and slower beyond.
+# Other devices keep 0.5 A: their evaluation time follows the pairs.
+AUTO_SKIN_ATOMS = 1024
+AUTO_SKIN_SMALL, AUTO_SKIN_LARGE = 1.0, 0.5
+
+
+def check_skin(skin):
+    """Validate a ``skin`` argument: ``"auto"`` or a finite, non-negative number (returned as given)."""
+    if isinstance(skin, str):
+        if skin != "auto":
+            raise ValueError("skin must be 'auto' or a finite non-negative number")
+        return skin
+    if not math.isfinite(skin) or skin < 0:
+        raise ValueError("skin must be finite and non-negative")
+    return skin
+
+
+def resolve_skin(skin, n_atoms: int, cuda: bool) -> float:
+    """The Verlet skin in Angstrom for calls of ``n_atoms`` atoms: ``skin`` itself unless it is ``"auto"``, which is
+    1.0 on a CUDA model below ``AUTO_SKIN_ATOMS`` atoms per engine call and 0.5 otherwise."""
+    if isinstance(skin, str):
+        check_skin(skin)
+        return AUTO_SKIN_SMALL if cuda and n_atoms < AUTO_SKIN_ATOMS else AUTO_SKIN_LARGE
+    return float(skin)
+
+
+def call_atoms(sizes, budget: int, max_systems=None) -> int:
+    """The most atoms one engine call of a batched run holds: its largest ``max_systems`` structures (all of them
+    when ``None``), capped at the atom budget. ``skin="auto"`` goes by this number."""
+    ns = sorted(sizes, reverse=True)
+    return min(sum(ns if max_systems is None else ns[:max_systems]), budget)
+
+
+class SkinGraphBuilder:
+    """Reuse one neighbour list across calls while no pair can have entered the cutoff (Verlet skin).
+
+    The list is built out to ``cutoff + skin`` and stored as integer image vectors, so the shifts
+    are recomputed from the *current* cell and the list survives a changing cell (barostat, cell
+    filter). Pairs beyond ``cutoff`` contribute exactly zero, so reuse is exact (up to summation
+    order) as long as the rule below holds.
+
+    **Rule.** Let ``C0`` be the cell and ``f0`` the fractional positions at the last rebuild, ``C``
+    and ``x`` the current cell and positions, ``u = max_i |x_i - f0_i C|`` the displacement relative
+    to the affinely deformed reference positions, and ``eps = ||C0^-1 (C - C0)||_2`` the strain.
+    Every pair that was *not* in the list had a length ``>= cutoff + skin`` at the rebuild, and its
+    vector changed by at most ``eps`` times its old length plus ``2u``. Its length is therefore
+    ``>= (cutoff + skin)(1 - eps) - 2u``, which is ``>= cutoff`` when ``2u + eps (cutoff + skin) <=
+    skin``. The list is reused only while that holds (strictly); otherwise it is rebuilt.
+
+    The list is also rebuilt when the number of atoms, the atomic numbers or the periodic flags
+    change, when ``skin <= 0``, and when the cell is singular and any direction is periodic (a slab's
+    zero c vector) and the cell changed, because the rule needs ``C0^-1``; while such a cell
+    stays exactly the same the rule is ``2 max|x - x0| < skin``. Without periodic directions the cell
+    is ignored and the rule reduces to ``2 max|x - x0| < skin``.
+
+    Parameters
+    ----------
+    cutoff : float
+        Model cutoff in Angstrom.
+    species_of : callable
+        Maps atomic numbers to model element indices.
+    skin : float or "auto", optional
+        Skin in Angstrom (default 0.5). ``0`` rebuilds on every call. ``"auto"`` takes the skin from the
+        size of each structure (:func:`resolve_skin`: 1.0 on a CUDA model under 1024 atoms, else 0.5).
+    backend : str, optional
+        Neighbour-list backend, as in :func:`build_graph`.
+    cuda : bool, optional
+        Whether the model that evaluates the graphs is on CUDA; only ``skin="auto"`` reads it.
+
+    Attributes
+    ----------
+    n_builds : int
+        Number of neighbour-list builds so far.
+    version : int
+        Graph version of the current list (changes only on a rebuild; ``-1`` if ``skin <= 0``).
+    skin : float
+        The skin in use (with ``"auto"``: that of the last structure, 1.0 before the first).
+    """
+
+    def __init__(self, cutoff: float, species_of: Callable, skin=0.5,
+                 backend: str = "native", cuda: bool = False):
+        check_skin(skin)
+        self.cutoff = float(cutoff)
+        self._auto, self._cuda = isinstance(skin, str), bool(cuda)
+        self.skin = AUTO_SKIN_SMALL if self._auto else float(skin)
+        self.species_of = species_of
+        self.backend = backend
+        self.n_builds = 0
+        self.version = -1
+        self._ref = None
+
+    def _size_skin(self, atoms):
+        """``skin="auto"``: the skin for this structure's size; a different one drops the stored list."""
+        if self._auto:
+            skin = resolve_skin("auto", len(atoms), self._cuda)
+            if skin != self.skin:
+                self.skin, self._ref = skin, None
+
+    def reusable(self, atoms) -> bool:
+        """Whether the stored list is still valid for ``atoms`` under the rule in the class docstring."""
+        ref = self._ref
+        if ref is None or self.skin <= 0:
+            return False
+        if (len(atoms) != ref["n"] or not np.array_equal(atoms.numbers, ref["numbers"])
+                or not np.array_equal(atoms.pbc, ref["pbc"])):
+            return False
+        pos = np.asarray(atoms.positions, dtype=np.float64)
+        if ref["cinv"] is None:  # nothing periodic: the cell does not matter
+            disp, eps = pos - ref["pos"], 0.0
+        elif ref["cinv"] is False:  # periodic with a singular cell (a slab's zero c): the cell must not change
+            if not np.array_equal(atoms.cell.array, ref["cell"]):
+                return False
+            disp, eps = pos - ref["pos"], 0.0
+        else:
+            cell = np.asarray(atoms.cell.array, dtype=np.float64)
+            disp = pos - ref["frac"] @ cell
+            dm = ref["cinv"] @ (cell - ref["cell"])
+            # the Frobenius norm bounds the spectral norm from above: when even it passes, so does the exact rule
+            # (same decision, no 3x3 SVD per call); otherwise decide with the spectral norm
+            eps = float(np.sqrt((dm * dm).sum()))
+            u2 = 2.0 * np.sqrt((disp ** 2).sum(axis=1).max(initial=0.0))
+            if u2 + eps * (self.cutoff + self.skin) < self.skin:
+                return True
+            eps = float(np.linalg.norm(dm, 2))
+        bound = 2.0 * np.sqrt((disp ** 2).sum(axis=1).max(initial=0.0)) + eps * (self.cutoff + self.skin)
+        return bool(bound < self.skin)  # False for NaN, so a non-finite state always rebuilds
+
+    def __call__(self, atoms):
+        """Return ``(graph, cell, pbc)`` for one structure, like :func:`build_graph`.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms
+            The structure.
+
+        Returns
+        -------
+        graph : Graph
+            Single-system graph with the current positions and shifts. Its ``version`` is unchanged
+            while the list is reused, so the engine keeps its cached graph metadata.
+        cell : list of numpy.ndarray
+            One float64 ``(3, 3)`` cell matrix, in a list for compatibility with :func:`build_graph`.
+        pbc : list of numpy.ndarray
+            One boolean ``(3,)`` array of periodic flags.
+        """
+        from .model import Graph
+
+        cell, pbc, pos = self._refresh(atoms)
+        ref = self._ref
+        g = Graph(positions=pos, species=ref["species"], system=np.zeros(len(atoms), dtype=np.int32),
+                  sender=ref["i"].astype(np.int32), receiver=ref["j"].astype(np.int32),
+                  shifts=ref["S"] @ cell, n_systems=1, version=self.version)
+        return g, [cell], [pbc]
+
+    def topology(self, atoms):
+        """Like :meth:`__call__` for the CUDA fast path: ``(ref, cell, pbc, pos)`` where ``ref`` holds the host int32 arrays
+        of the current list (``species``, ``system``, ``i`` (sender), ``j`` (receiver), ``S32`` (image shifts)) and
+        ``ref["version"]`` is the graph version; nothing is copied per call while the list is reused."""
+        cell, pbc, pos = self._refresh(atoms)
+        ref = self._ref
+        if "S32" not in ref:
+            ref["i32"], ref["j32"] = ref["i"].astype(np.int32), ref["j"].astype(np.int32)
+            ref["S32"] = np.ascontiguousarray(np.rint(ref["S"]).astype(np.int32).reshape(-1, 3))
+            ref["system"] = np.zeros(len(atoms), dtype=np.int32)
+        ref["version"] = self.version
+        return ref, cell, pbc, pos
+
+    def _refresh(self, atoms):
+        self._size_skin(atoms)
+        cell = np.asarray(atoms.cell.array, dtype=np.float64)
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        pos = np.asarray(atoms.positions, dtype=np.float64)
+        if not self.reusable(atoms):
+            i, j, S = _single_nl(atoms, self.cutoff + self.skin, self.backend)
+            if not pbc.any():
+                cinv = None
+            elif abs(np.linalg.det(cell)) > 1e-12 and np.isfinite(cell).all():
+                cinv = np.linalg.inv(cell)
+            else:
+                cinv = False
+            self._ref = {"n": len(atoms), "numbers": np.array(atoms.numbers), "pbc": pbc.copy(),
+                         "pos": pos.copy(), "cell": cell.copy(), "cinv": cinv,
+                         "frac": pos @ cinv if cinv is not None and cinv is not False else None,
+                         "i": i, "j": j, "S": S,
+                         "species": np.asarray(self.species_of(atoms.numbers), dtype=np.int32)}
+            self.n_builds += 1
+            self.version = next_graph_version() if self.skin > 0 else -1
+        return cell, pbc, pos

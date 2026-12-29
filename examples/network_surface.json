@@ -1,0 +1,9 @@
+{
+  "with_D3": true,
+  "surface_vacancies": true,
+  "fix_mode": "percent",
+  "fixbelow": 0.3,
+  "ftol_opt": 0.05,
+  "steps": 500,
+  "adsorption": ["CO"]
+}

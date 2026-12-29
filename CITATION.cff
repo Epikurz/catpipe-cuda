@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "Please cite CatPipe CUDA if you use it in your research."
+type: software
+title: "CatPipe CUDA"
+version: "0.7.1"
+authors:
+  - family-names: Zhao
+    given-names: Huabo
+license: Apache-2.0
+abstract: "GPU workflows for surface adsorption, reaction networks and transition state searches."
+keywords:
+  - heterogeneous catalysis
+  - transition states
+  - reaction networks
+  - CUDA

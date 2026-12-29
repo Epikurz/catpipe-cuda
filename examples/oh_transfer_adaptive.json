@@ -1,0 +1,30 @@
+{
+  "defaults": {
+    "steps": 500,
+    "fmax": 0.05,
+    "max_pairs": 15,
+    "min_pairs": 15,
+    "good_target": 2,
+    "ts_profile": "adaptive",
+    "ts_window": 9,
+    "ts_slots": 3,
+    "symprec": 0.01,
+    "save_pairs": true
+  },
+  "reactions": [
+    {
+      "name": "OH + OH -> O + H2O",
+      "type": "transfer",
+      "donor": [
+        "OH",
+        "O"
+      ],
+      "acceptor": [
+        "OH",
+        "H2O"
+      ],
+      "element": "H",
+      "max_structures": 96
+    }
+  ]
+}

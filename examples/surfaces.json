@@ -1,0 +1,11 @@
+{
+  "project": "project/catpipe.toml",
+  "workpath": "surface-runs",
+  "surfaces_dir": "slabs",
+  "defaults": {"fix_mode": "percent", "fixbelow": 0.30},
+  "surfaces": [
+    {"name": "Fe100", "file": "Fe.100.vasp"},
+    {"name": "Fe5C2_021", "file": "Fe5C2.021.arc"},
+    {"name": "Fe5C2_100", "file": "Fe5C2.100.vasp", "fix_mode": "relative", "fixbelow": 3.0}
+  ]
+}

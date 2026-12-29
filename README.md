@@ -1,0 +1,63 @@
+# CatPipe CUDA
+
+**Huabo Zhao** · 0.7.1 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。它支持 HPNN 和 TurboMACE 两种后端，通过命令行、编号菜单或本地图形工作台使用。
+
+## 计算流程
+
+1. 固定指定原子，弛豫表面，按需生成单碳空位。
+2. 枚举、优化和识别吸附物，复用同一反应网络中的物种结果。
+3. 根据反应能筛选任务，为解离、转移与扩散反应生成末态并配对。
+4. 组合 CI-NEB、Dimer 和有限差分频率分析搜索过渡态。启用双下坡后，检查两端物种并记录 Verified 结果。
+5. 从归档分析反应路径和势能图。局部频率筛选与全自由度鞍点验证的含义不同，报告结果时请注明验证范围。
+
+## 快速开始
+
+按 [安装说明](INSTALL.md) 准备环境。安装时从随仓库提供的 TurboMACE 0.1.1 源码编译私有推理模块。无需另装 TurboMACE 或其 CUDA wheel。请自行提供适用的可信模型。仓库包含吸附物库、成键图、反应模板以及一个理想 bcc Fe(100) 2×2 示例。模型和计算结果不随包提供。原生 D3 还需要外部参数表，具体选择应与模型的训练参考一致。
+
+启动图形工作台或编号菜单。
+
+```bash
+catpipe gui
+catpipe menu
+```
+
+命令行示例使用自备模型和内置的[理想铁表面](src/catpipe_app/data/Fe_bcc_100_2x2.vasp)。该结构由 ASE bcc100 生成，晶格常数 2.87 Å，共 6 层、24 个 Fe 原子，两侧真空各 10 Å，未经弛豫。请先验证模型覆盖 Fe、C、O。使用自己的表面时，将 `--example-surface` 换为 `--surface surface.vasp`。
+
+```bash
+catpipe init demo --template co --example-surface --model model.tmace
+catpipe check -c demo/catpipe.toml
+catpipe check -c demo/catpipe.toml --single-point
+catpipe run -c demo/catpipe.toml
+catpipe status -c demo/catpipe.toml
+```
+
+可用 `--template network-131` 选择 131 条反应。按体系修改生成的 TOML，下面的设置表示每条反应最多搜索 300 对，目标为 3 个独立 Verified 过渡态。候选耗尽时可能提前结束。
+
+```toml
+[search]
+strategy = "adaptive"
+max_pairs = 300
+verified_target = 3
+```
+
+断点续算使用 `catpipe resume -c demo/catpipe.toml`。请保持模型、结构和配置与原任务一致。运行项目和模型建议存储在仓库外。
+
+## 使用指南
+
+- [后端选择、模型格式和色散](docs/BACKENDS.md)
+- [图形工作台](docs/GUI.md)
+- [多表面计算](docs/SURFACE_CAMPAIGN.md)
+- [TurboMACE 自动调参](docs/GPU_TUNING.md)
+- [反应枚举、拆分和路径分析](TOOLS.md)
+
+## 作者、引用与许可
+
+作者为 Huabo Zhao。使用本软件发表研究时，欢迎引用 [CITATION.cff](CITATION.cff)，并根据实际使用的方法引用模型、算法与第三方软件。
+
+CatPipe CUDA 原创部分采用 [Apache License 2.0](LICENSE)。内置 TurboMACE 推理核心与 LASP-D3 衍生组件保留各自的 MIT 许可。详见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。模型、原生 D3 参数表与用户输入的授权由各自提供者决定。
+
+## 0.7.1
+
+TurboMACE 解离终态筛选支持[单帧异常隔离和原子塌缩检测](docs/FS_GUARD.md)。

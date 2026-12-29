@@ -1,0 +1,698 @@
+{
+  "comments": "CatPipe CUDA | 131 reactions",
+  "workpath": "./",
+  "config_json": "config.json",
+  "surface": "surface.vasp",
+  "max_is_rounds": 3,
+  "fixatommode": false,
+  "max_is": 20,
+  "max_fs_num": 1000,
+  "max_opt": 20,
+  "fixbelow": 0.3,
+  "with_D3": true,
+  "ftol_opt": 0.05,
+  "ftol_desw": 0.05,
+  "e_dif": 0.1,
+  "d_dif": 0.15,
+  "en_window": 1.2,
+  "is_region": [
+    [
+      0.0,
+      1
+    ],
+    [
+      0,
+      1
+    ]
+  ],
+  "site_filt": true,
+  "temperature": 500,
+  "pressure": 1.0,
+  "deltaE": 3.0,
+  "desw_optpath": "all",
+  "desw_optpath_cycle": 3,
+  "desw_optpath_countP": 10,
+  "dissociate": [
+    {
+      "is_name": "CHCO",
+      "fs_name1": "CCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCO",
+      "fs_name1": "O",
+      "fs_name2": "CHC"
+    },
+    {
+      "is_name": "CHCO",
+      "fs_name1": "CO",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CCHO",
+      "fs_name1": "C",
+      "fs_name2": "CHO"
+    },
+    {
+      "is_name": "CCHO",
+      "fs_name1": "CCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCHO",
+      "fs_name1": "O",
+      "fs_name2": "CHC"
+    },
+    {
+      "is_name": "C2H6",
+      "fs_name1": "CH3CH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCHOH",
+      "fs_name1": "CCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCHOH",
+      "fs_name1": "CCOH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCHOH",
+      "fs_name1": "CHC",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "CCOH",
+      "fs_name1": "C",
+      "fs_name2": "COH"
+    },
+    {
+      "is_name": "CCOH",
+      "fs_name1": "CCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCOH",
+      "fs_name1": "OH",
+      "fs_name2": "CC"
+    },
+    {
+      "is_name": "CH2CCHOH",
+      "fs_name1": "CH2CCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CCHOH",
+      "fs_name1": "CH2CCH",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "CH2CH2O",
+      "fs_name1": "CH2CHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CH2O",
+      "fs_name1": "CHCH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CH2O",
+      "fs_name1": "O",
+      "fs_name2": "C2H4"
+    },
+    {
+      "is_name": "CH2CH2O",
+      "fs_name1": "CH2O",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CHCH2",
+      "fs_name1": "CH2CHCH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH2",
+      "fs_name1": "CH2CCH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH2",
+      "fs_name1": "CH2CH",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CHCH",
+      "fs_name1": "CH2CCH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH",
+      "fs_name1": "CH2CHC",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH",
+      "fs_name1": "CH2CH",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CH2CHCH",
+      "fs_name1": "CHCH",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CHCO",
+      "fs_name1": "O",
+      "fs_name2": "CH2CHC"
+    },
+    {
+      "is_name": "CH2CHCO",
+      "fs_name1": "CH2CH",
+      "fs_name2": "CO"
+    },
+    {
+      "is_name": "CH2CHO",
+      "fs_name1": "CH2CO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHO",
+      "fs_name1": "CHCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHO",
+      "fs_name1": "O",
+      "fs_name2": "CH2CH"
+    },
+    {
+      "is_name": "CH2CHO",
+      "fs_name1": "CHO",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CH",
+      "fs_name1": "CH2C",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CH",
+      "fs_name1": "CHCH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CH",
+      "fs_name1": "CH",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CO",
+      "fs_name1": "CHCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CO",
+      "fs_name1": "O",
+      "fs_name2": "CH2C"
+    },
+    {
+      "is_name": "CH2CO",
+      "fs_name1": "CO",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2C",
+      "fs_name1": "C",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2C",
+      "fs_name1": "CHC",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2O",
+      "fs_name1": "CHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2O",
+      "fs_name1": "O",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH3CH2OH",
+      "fs_name1": "CH3CH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2OH",
+      "fs_name1": "CH3CH2",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "CH3CH2O",
+      "fs_name1": "CH2CH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2O",
+      "fs_name1": "O",
+      "fs_name2": "CH3CH2"
+    },
+    {
+      "is_name": "CH3CH2O",
+      "fs_name1": "CH2O",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3CH2",
+      "fs_name1": "CH3CH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2",
+      "fs_name1": "C2H4",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2",
+      "fs_name1": "CH2",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3CHCH2",
+      "fs_name1": "CH2CHCH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CHCH2",
+      "fs_name1": "CH2CH",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3CHCH2",
+      "fs_name1": "CH3CH",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH3CH",
+      "fs_name1": "CH2CH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH",
+      "fs_name1": "CH3C",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH",
+      "fs_name1": "CH",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3C",
+      "fs_name1": "C",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3C",
+      "fs_name1": "CH2C",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3O",
+      "fs_name1": "CH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3O",
+      "fs_name1": "O",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH4",
+      "fs_name1": "CH3",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHO",
+      "fs_name1": "CHCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHO",
+      "fs_name1": "CCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHO",
+      "fs_name1": "O",
+      "fs_name2": "CHCH"
+    },
+    {
+      "is_name": "CHCHO",
+      "fs_name1": "CHO",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CHCH",
+      "fs_name1": "CHC",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCOH",
+      "fs_name1": "CHCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCOH",
+      "fs_name1": "CHC",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "CHC",
+      "fs_name1": "C",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CHC",
+      "fs_name1": "CC",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHOH",
+      "fs_name1": "CHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHOH",
+      "fs_name1": "COH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHOH",
+      "fs_name1": "OH",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CHO",
+      "fs_name1": "CO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHO",
+      "fs_name1": "O",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "HCOO",
+      "fs_name1": "CO2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CO",
+      "fs_name1": "C",
+      "fs_name2": "O"
+    },
+    {
+      "is_name": "CO2",
+      "fs_name1": "O",
+      "fs_name2": "CO"
+    },
+    {
+      "is_name": "OH",
+      "fs_name1": "O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "H2O",
+      "fs_name1": "OH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH",
+      "fs_name1": "C",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2",
+      "fs_name1": "CH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3",
+      "fs_name1": "CH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "C2H4",
+      "fs_name1": "CH2CH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "COH",
+      "fs_name1": "C",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "COH",
+      "fs_name1": "CO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHOH",
+      "fs_name1": "CCHOH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHOH",
+      "fs_name1": "CHCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHOH",
+      "fs_name1": "CHCOH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCHOH",
+      "fs_name1": "CHCH",
+      "fs_name2": "OH"
+    },
+    {
+      "is_name": "CHCHOH",
+      "fs_name1": "CHOH",
+      "fs_name2": "CH"
+    },
+    {
+      "is_name": "CHCH2O",
+      "fs_name1": "CHCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CHCH2O",
+      "fs_name1": "CCH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2OH",
+      "fs_name1": "CH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2OH",
+      "fs_name1": "CHOH",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2OH",
+      "fs_name1": "OH",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CCH2O",
+      "fs_name1": "CH2CCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CCH2O",
+      "fs_name1": "O",
+      "fs_name2": "CH2CCH2"
+    },
+    {
+      "is_name": "CH2CCH2O",
+      "fs_name1": "CH2C",
+      "fs_name2": "CH2O"
+    },
+    {
+      "is_name": "CH3CH2CH3",
+      "fs_name1": "CH3CH2CH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2CH3",
+      "fs_name1": "CH3CH2",
+      "fs_name2": "CH3"
+    },
+    {
+      "is_name": "CH3CH2CH2",
+      "fs_name1": "CH3CHCH2",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH3CH2CH2",
+      "fs_name1": "CH3CH2",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CCH2",
+      "fs_name1": "CH2C",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CH2CHCH2O",
+      "fs_name1": "CH2CCH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH2O",
+      "fs_name1": "CH2CHCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHCH2O",
+      "fs_name1": "O",
+      "fs_name2": "CH2CHCH2"
+    },
+    {
+      "is_name": "CH2CHCHO",
+      "fs_name1": "CH2CHCO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CHC",
+      "fs_name1": "CHC",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CCH2O",
+      "fs_name1": "C",
+      "fs_name2": "CH2O"
+    },
+    {
+      "is_name": "CCH2O",
+      "fs_name1": "CCHO",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CCH2O",
+      "fs_name1": "O",
+      "fs_name2": "CH2C"
+    },
+    {
+      "is_name": "CCO",
+      "fs_name1": "C",
+      "fs_name2": "CO"
+    },
+    {
+      "is_name": "CH2CH2OH",
+      "fs_name1": "CH2CH2O",
+      "fs_name2": "H"
+    },
+    {
+      "is_name": "CH2CH2OH",
+      "fs_name1": "OH",
+      "fs_name2": "C2H4"
+    },
+    {
+      "is_name": "CH2CH2OH",
+      "fs_name1": "CH2",
+      "fs_name2": "CH2OH"
+    },
+    {
+      "is_name": "C2H4",
+      "fs_name1": "CH2",
+      "fs_name2": "CH2"
+    },
+    {
+      "is_name": "CC",
+      "fs_name1": "C",
+      "fs_name2": "C"
+    },
+    {
+      "is_name": "CHCH",
+      "fs_name1": "CH",
+      "fs_name2": "CH"
+    }
+  ],
+  "diffuse": [
+    {
+      "is_name": "CO"
+    },
+    {
+      "is_name": "CH"
+    },
+    {
+      "is_name": "CH2"
+    },
+    {
+      "is_name": "CH3"
+    },
+    {
+      "is_name": "OH"
+    },
+    {
+      "is_name": "H"
+    },
+    {
+      "is_name": "O"
+    }
+  ],
+  "transfer": [
+    {
+      "A_is": "CH",
+      "A_fs": "C",
+      "B_is": "O",
+      "B_fs": "OH",
+      "X": "H"
+    },
+    {
+      "A_is": "CH2",
+      "A_fs": "CH",
+      "B_is": "O",
+      "B_fs": "OH",
+      "X": "H"
+    },
+    {
+      "A_is": "CH3",
+      "A_fs": "CH2",
+      "B_is": "O",
+      "B_fs": "OH",
+      "X": "H"
+    },
+    {
+      "A_is": "H2O",
+      "A_fs": "OH",
+      "B_is": "O",
+      "B_fs": "OH",
+      "X": "H"
+    },
+    {
+      "A_is": "CO",
+      "A_fs": "C",
+      "B_is": "CO",
+      "B_fs": "CO2",
+      "X": "O"
+    }
+  ],
+  "surface_vacancies": true,
+  "fix_mode": "percent",
+  "min_pairs": 1,
+  "max_pairs": 120,
+  "verified_target": 3,
+  "steps": 500
+}

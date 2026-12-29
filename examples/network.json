@@ -1,0 +1,13 @@
+{
+  "with_D3": true, "deltaE": 2.5, "ftol_opt": 0.05,
+  "desw_min": 3, "desw_max": 3, "good_target": 1,
+  "steps": 500,
+  "dissociate": [
+    {"is_name": "CO", "fs_name1": "C", "fs_name2": "O"},
+    {"is_name": "OH", "fs_name1": "O", "fs_name2": "H"}
+  ],
+  "transfer": [
+    {"A_is": "CO", "A_fs": "C", "B_is": "CO", "B_fs": "CO2", "X": "O", "max_structures": 50}
+  ],
+  "diffuse": [{"is_name": "CO"}]
+}

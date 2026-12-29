@@ -1,0 +1,1571 @@
+// CUDA engine, edge stage: radial functions (spline tables or the exact radial MLP), edge_sum and node_div
+// (density blocks), ZBL and the attention block's edge MLP (see cuda_engine_impl.cuh).
+
+#include "cuda_engine_impl.cuh"
+#include "cuda_kernels_common.cuh"
+
+namespace turbomace {
+namespace TM_NS {
+namespace {
+
+// ============================================================================ kernels
+
+// node_div over a whole feature value: nb blocks with (off, width) per node.
+// One thread block per node; threads stride over the node's features (coalesced).
+__global__ void k_node_div(int64_t N, int nb, const int64_t* boff, const int64_t* bw, fp a,
+                           fp b, const fp* rho, const fp* x, fp* y) {
+  const int64_t n = blockIdx.x;
+  const fp inv = 1.0 / (a * rho[n] + b);
+  for (int k = 0; k < nb; ++k) {
+    const int64_t base = N * boff[k] + n * bw[k];
+    for (int64_t q = threadIdx.x; q < bw[k]; q += blockDim.x) y[base + q] = x[base + q] * inv;
+  }
+}
+__global__ void k_node_div_bwd(int64_t N, int nb, const int64_t* boff, const int64_t* bw, fp a,
+                               fp b, const fp* rho, const fp* y, const fp* gy,
+                               fp* gx, fp* grho, bool set_gx) {
+  __shared__ fp wsum[32];
+  const int64_t n = blockIdx.x;
+  const fp inv = 1.0 / (a * rho[n] + b);
+  fp acc = 0;
+  for (int k = 0; k < nb; ++k) {
+    const int64_t base = N * boff[k] + n * bw[k];
+    for (int64_t q = threadIdx.x; q < bw[k]; q += blockDim.x) {
+      if (gx) gx[base + q] = (set_gx ? fp(0) : gx[base + q]) + gy[base + q] * inv;
+      acc += gy[base + q] * y[base + q];
+    }
+  }
+  if (!grho) return;  // uniform
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+  if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    fp t = 0;
+    for (int w = 0; w < int(blockDim.x >> 5); ++w) t += wsum[w];  // fixed order: deterministic
+    grho[n] += -a * t * inv;
+  }
+}
+
+// Vectorised node_div (density follow-up, TM_NODE_DIV=0 for the kernels above): the block table is a
+// kernel argument (no int64 loads per block), and the node's features move as 16-byte vectors (float4 / double2)
+// when every block offset and width is a multiple of the vector width and the buffers are 16-byte aligned.
+// The per-node sum of the backward is reduced in the same fixed order as k_node_div_bwd (per-thread partials,
+// warp shuffle, warps in order), but each thread's partial covers V consecutive elements, so the rounding
+// differs from the scalar kernel.
+constexpr int kNdMaxBlocks = 8;
+struct NdBlocks {
+  int nb;
+  int64_t off[kNdMaxBlocks], w[kNdMaxBlocks];  // in vectors of V elements
+};
+template <int V> struct NdVec;
+template <> struct NdVec<4> { using T = float4; };
+template <> struct NdVec<2> { using T = double2; };
+__device__ __forceinline__ float4 nd_scale(float4 v, float s) { return make_float4(v.x * s, v.y * s, v.z * s, v.w * s); }
+__device__ __forceinline__ double2 nd_scale(double2 v, double s) { return make_double2(v.x * s, v.y * s); }
+__device__ __forceinline__ float nd_dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+__device__ __forceinline__ double nd_dot(double2 a, double2 b) { return a.x * b.x + a.y * b.y; }
+__device__ __forceinline__ float4 nd_fma(float4 g, float s, float4 c) {
+  return make_float4(c.x + g.x * s, c.y + g.y * s, c.z + g.z * s, c.w + g.w * s);
+}
+__device__ __forceinline__ double2 nd_fma(double2 g, double s, double2 c) { return make_double2(c.x + g.x * s, c.y + g.y * s); }
+
+template <int V>
+__global__ void k_node_div_v(int64_t N, NdBlocks B, fp a, fp b, const fp* __restrict__ rho, const fp* __restrict__ x,
+                             fp* __restrict__ y) {
+  using T = typename NdVec<V>::T;
+  const int64_t n = blockIdx.x;
+  const fp inv = fp(1) / (a * rho[n] + b);
+  const T* xv = reinterpret_cast<const T*>(x);
+  T* yv = reinterpret_cast<T*>(y);
+  for (int k = 0; k < B.nb; ++k) {
+    const int64_t base = N * B.off[k] + n * B.w[k];
+    for (int64_t q = threadIdx.x; q < B.w[k]; q += blockDim.x) yv[base + q] = nd_scale(xv[base + q], inv);
+  }
+}
+// The edge_sum backward of rho's producer, fused into the node_div backward (TM_NODE_DIV=2, the default, when
+// rho has no other consumer and the plan is untiled): dE/dr[e] += dE/drho[n] * d(rho column)/dr for the node's
+// edges, with the same dE/drho value and the same per-edge arithmetic as k_edge_sum's backward.
+struct NdEdgeSum {
+  const fp* Wm = nullptr;  // exact radial MLP: materialised value / d/dr ([E, n_out]); else the spline table
+  const fp* dWm = nullptr;
+  int64_t col = 0;
+  const int64_t* row_ptr = nullptr;
+  const int32_t *snd = nullptr, *species = nullptr, *species_r = nullptr;
+  const double* r = nullptr;
+  fp* gr = nullptr;
+};
+template <int V, bool ES = false>
+__global__ void k_node_div_bwd_v(int64_t N, NdBlocks B, fp a, fp b, const fp* __restrict__ rho, const fp* __restrict__ y,
+                                 const fp* __restrict__ gy, fp* gx, fp* grho, bool set_gx, DSpline sp,
+                                 NdEdgeSum es) {
+  using T = typename NdVec<V>::T;
+  __shared__ fp wsum[32];
+  __shared__ fp go_s;
+  const int64_t n = blockIdx.x;
+  const fp inv = fp(1) / (a * rho[n] + b);
+  const T* yv = reinterpret_cast<const T*>(y);
+  const T* gyv = reinterpret_cast<const T*>(gy);
+  T* gxv = reinterpret_cast<T*>(gx);
+  fp acc = 0;
+  for (int k = 0; k < B.nb; ++k) {
+    const int64_t base = N * B.off[k] + n * B.w[k];
+    for (int64_t q = threadIdx.x; q < B.w[k]; q += blockDim.x) {
+      const T g = gyv[base + q];
+      if (gx) gxv[base + q] = set_gx ? nd_scale(g, inv) : nd_fma(g, inv, gxv[base + q]);
+      if (grho) acc += nd_dot(g, yv[base + q]);
+    }
+  }
+  if (!grho) return;  // uniform
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+  if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    fp t = 0;
+    for (int w = 0; w < int(blockDim.x >> 5); ++w) t += wsum[w];  // fixed order: deterministic
+    if constexpr (ES) go_s = fp(0) + -a * t * inv;  // as the zeroed rho gradient plus this op's term
+    else grho[n] += -a * t * inv;
+  }
+  if constexpr (ES) {
+    __syncthreads();
+    const fp go = go_s;
+    for (int64_t e = es.row_ptr[n] + threadIdx.x; e < es.row_ptr[n + 1]; e += blockDim.x) {
+      if (es.Wm) {
+        if (es.r[e] >= sp.r_cut) continue;
+        es.gr[e] += go * es.dWm[e * sp.n_out + es.col];
+        continue;
+      }
+      const fp* row;
+      fp tt, ih;
+      if (!sp.locate(es.species[es.snd[e]], es.species_r[n], es.r[e], row, tt, ih)) continue;
+      es.gr[e] += go * sp.der(row, tt, ih, es.col);
+    }
+  }
+}
+
+// node_div forward with rho's edge_sum forward fused in (TM_NODE_DIV=2, untiled plans without checkpointing):
+// warp 0 sums the node's edges exactly as k_edge_sum's warp does (lane stride, then the same shuffle tree), writes
+// rho[n] and the other warps wait for 1 / (a rho + b).
+template <int V>
+__global__ void k_node_div_es_v(int64_t N, NdBlocks B, fp a, fp b, fp* __restrict__ rho, const fp* __restrict__ x,
+                                fp* __restrict__ y, DSpline sp, NdEdgeSum es) {
+  using T = typename NdVec<V>::T;
+  __shared__ fp inv_s;
+  const int64_t n = blockIdx.x;
+  if (threadIdx.x < 32) {
+    const int lane = threadIdx.x;
+    fp s = 0;
+    for (int64_t e = es.row_ptr[n] + lane; e < es.row_ptr[n + 1]; e += 32) {
+      if (es.Wm) {
+        if (es.r[e] >= sp.r_cut) continue;
+        s += es.Wm[e * sp.n_out + es.col];
+        continue;
+      }
+      const fp* row;
+      fp t, ih;
+      if (!sp.locate(es.species[es.snd[e]], es.species_r[n], es.r[e], row, t, ih)) continue;
+      s += sp.val(row, t, es.col);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+    if (lane == 0) {
+      rho[n] = s;
+      inv_s = fp(1) / (a * s + b);
+    }
+  }
+  __syncthreads();
+  const fp inv = inv_s;
+  const T* xv = reinterpret_cast<const T*>(x);
+  T* yv = reinterpret_cast<T*>(y);
+  for (int k = 0; k < B.nb; ++k) {
+    const int64_t base = N * B.off[k] + n * B.w[k];
+    for (int64_t q = threadIdx.x; q < B.w[k]; q += blockDim.x) yv[base + q] = nd_scale(xv[base + q], inv);
+  }
+}
+
+// one warp per node: lanes stride over the node's edges, fixed-order shuffle sum (deterministic)
+__device__ __forceinline__ fp warp_sum(fp s) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+  return s;
+}
+// Wm/dWm (exact radial MLP): materialised [E, sp.n_out] values and d/dr instead of the table
+__global__ void k_edge_sum(int64_t N, DSpline sp, const fp* Wm, const fp* dWm, int64_t col, const int64_t* row_ptr,
+                           const int32_t* snd, const int32_t* species, const int32_t* species_r,
+                           const double* r, const fp* go, fp* rho, fp* gr) {
+  const int64_t n = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (n >= N) return;
+  fp s = 0;
+  for (int64_t e = row_ptr[n] + lane; e < row_ptr[n + 1]; e += 32) {
+    if (Wm) {
+      if (r[e] >= sp.r_cut) continue;
+      if (go) gr[e] += go[n] * dWm[e * sp.n_out + col];
+      else s += Wm[e * sp.n_out + col];
+      continue;
+    }
+    const fp* row;
+    fp t, ih;
+    if (!sp.locate(species[snd[e]], species_r[n], r[e], row, t, ih)) continue;
+    if (go) gr[e] += go[n] * sp.der(row, t, ih, col);
+    else s += sp.val(row, t, col);
+  }
+  if (!go) {
+    s = warp_sum(s);
+    if (lane == 0) rho[n] = s;
+  }
+}
+// Alchemical edge weights w: rho_n = sum_e w_e R_e (forward, go null; the lanes' order of k_edge_sum); the
+// backward adds go w_e dR_e/dr to dE/dr and go R_e to dE/dw_e (ga, float64; each edge has one receiver: no race)
+__global__ void k_edge_sum_alch(int64_t N, DSpline sp, const fp* Wm, const fp* dWm, int64_t col,
+                                const int64_t* row_ptr, const int32_t* snd, const int32_t* species,
+                                const int32_t* species_r, const double* r, const double* __restrict__ w,
+                                const fp* go, fp* rho, fp* gr, double* ga) {
+  const int64_t n = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (n >= N) return;
+  fp s = 0;
+  for (int64_t e = row_ptr[n] + lane; e < row_ptr[n + 1]; e += 32) {
+    fp v, d = 0;
+    if (Wm) {
+      if (r[e] >= sp.r_cut) continue;
+      v = Wm[e * sp.n_out + col];
+      if (go) d = dWm[e * sp.n_out + col];
+    } else {
+      const fp* row;
+      fp t, ih;
+      if (!sp.locate(species[snd[e]], species_r[n], r[e], row, t, ih)) continue;
+      v = sp.val(row, t, col);
+      if (go) d = sp.der(row, t, ih, col);
+    }
+    if (go) {
+      gr[e] += go[n] * (fp(w[e]) * d);
+      ga[e] += double(go[n]) * double(v);
+    } else {
+      s += fp(w[e]) * v;
+    }
+  }
+  if (!go) {
+    s = warp_sum(s);
+    if (lane == 0) rho[n] = s;
+  }
+}
+
+// Per species pair (TM_ZBL_TABLE): the screening length (two pow per active edge before), the radii sum and the
+// prefactor, computed once by k_zbl_pairs with the expressions d_zbl evaluated per edge, so the same bits.
+struct ZblPair {
+  double a, rs, pre;
+};
+struct ZblParams {
+  double c[4];
+  double a_exp, a_pref, r_cut;
+  int p;
+  int skip;  // TM_ZBL_SKIP (default 1): return before the exponentials beyond the covalent radii (exact zeros)
+  int nel;   // elements (rows of the pair table)
+  const double* radii;
+  const double* Z;
+  const ZblPair* pairs;  // nel x nel, or null: per-edge evaluation
+};
+__device__ void d_poly_cutoff(double r, double r_max, int p, double& f, double& df) {
+  if (r >= r_max) {
+    f = df = 0;
+    return;
+  }
+  const double u = r / r_max, up = pow(u, double(p));
+  const double c1 = (p + 1.0) * (p + 2.0) / 2.0, c2 = p * (p + 2.0), c3 = p * (p + 1.0) / 2.0;
+  f = 1.0 - c1 * up + c2 * up * u - c3 * up * u * u;
+  df = u == 0 ? 0.0 : (-c1 * p * up / u + c2 * (p + 1) * up - c3 * (p + 2) * up * u) / r_max;
+}
+__device__ __forceinline__ ZblPair d_zbl_pair(const ZblParams& z, int si, int ri) {
+  const double Zu = z.Z[si], Zv = z.Z[ri];
+  return {z.a_pref * 0.529 / (pow(Zu, z.a_exp) + pow(Zv, z.a_exp)), z.radii[si] + z.radii[ri], 0.5 * 14.3996 * Zu * Zv};
+}
+__global__ void k_zbl_pairs(ZblParams z, ZblPair* out) {
+  const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < z.nel * z.nel) out[i] = d_zbl_pair(z, i / z.nel, i % z.nel);
+}
+__device__ void d_zbl(const ZblParams& z, int si, int ri, double r, double& V, double& dV) {
+  V = dV = 0;
+  if (r >= z.r_cut) return;
+  const ZblPair P = z.pairs ? z.pairs[si * z.nel + ri] : ZblPair{0, z.radii[si] + z.radii[ri], 0};
+  if (z.skip && r >= P.rs) return;
+  const double B[4] = {3.2, 0.9423, 0.4028, 0.2016};
+  const ZblPair Q = z.pairs ? P : d_zbl_pair(z, si, ri);
+  const double a = Q.a;
+  double phi = 0, dphi = 0;
+  for (int k = 0; k < 4; ++k) {
+    const double t = z.c[k] * exp(-B[k] * r / a);
+    phi += t;
+    dphi += -B[k] / a * t;
+  }
+  double env, denv;
+  d_poly_cutoff(r, Q.rs, z.p, env, denv);
+  const double pre = Q.pre;
+  V = pre * phi / r * env;
+  dV = pre * ((dphi / r - phi / (r * r)) * env + phi / r * denv);
+}
+__global__ void k_zbl(int64_t N, ZblParams z, const int64_t* row_ptr, const int32_t* snd,
+                      const int32_t* species, const int32_t* species_r, const double* r, const fp* go,
+                      fp* o, fp* gr) {
+  const int64_t n = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (n >= N) return;
+  fp s = 0;
+  for (int64_t e = row_ptr[n] + lane; e < row_ptr[n + 1]; e += 32) {
+    double V, dV;
+    d_zbl(z, species[snd[e]], species_r[n], r[e], V, dV);
+    if (go && (!z.skip || dV != 0)) gr[e] += go[n] * dV;
+    s += V;
+  }
+  if (!go) {
+    s = warp_sum(s);
+    if (lane == 0) o[n] = s;
+  }
+}
+// Alchemical edge weights w: each edge's pair energy times w_e, summed in float64 (forward, go null); the
+// backward adds go w_e dV/dr to dE/dr and go V_e to dE/dw_e (ga). One warp per node, fixed order.
+__global__ void k_zbl_alch(int64_t N, ZblParams z, const int64_t* row_ptr, const int32_t* snd, const int32_t* species,
+                           const int32_t* species_r, const double* r, const double* __restrict__ w, const fp* go,
+                           fp* o, fp* gr, double* ga) {
+  const int64_t n = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (n >= N) return;
+  double s = 0;
+  for (int64_t e = row_ptr[n] + lane; e < row_ptr[n + 1]; e += 32) {
+    double V, dV;
+    d_zbl(z, species[snd[e]], species_r[n], r[e], V, dV);
+    if (go) {
+      gr[e] += fp(double(go[n]) * (w[e] * dV));
+      ga[e] += double(go[n]) * V;
+    } else {
+      s += w[e] * V;
+    }
+  }
+  if (!go) {
+#pragma unroll
+    for (int k = 16; k > 0; k >>= 1) s += __shfl_down_sync(0xffffffffu, s, k);
+    if (lane == 0) o[n] = fp(s);
+  }
+}
+
+// One block of ZB threads per node (TM_ZBL_BLOCK, small graphs): thread t evaluates edges row_ptr[n] + t, + ZB, ... at once, the
+// warp-per-node kernel above walks them 32 at a time (a ZBL evaluation is ~2 us of double-precision exp/pow, so its 3-4 serial
+// rounds, each as slow as its slowest lane, were ~18 us at 135 atoms). The forward adds the values in the order of the
+// warp kernel (lane l: its edges l, l + 32, ... in sequence, then the same shuffle tree), through shared memory: same bits.
+constexpr int ZB = 128;
+// dv (TM_ZBL_DV): the forward stores every edge's dV/dr and the backward reads it instead of evaluating the
+// potential again (the same values, so the same bits)
+__global__ void __launch_bounds__(ZB) k_zbl_blk(int64_t N, ZblParams z, const int64_t* row_ptr, const int32_t* snd,
+                                                const int32_t* species, const int32_t* species_r, const double* r,
+                                                const fp* go, fp* o, fp* gr, double* dv = nullptr) {
+  const int64_t n = blockIdx.x;
+  const int t = threadIdx.x;
+  const int64_t e0 = row_ptr[n], e1 = row_ptr[n + 1];
+  if (go) {
+    for (int64_t e = e0 + t; e < e1; e += ZB) {
+      double V, dV;
+      if (dv) dV = dv[e];
+      else d_zbl(z, species[snd[e]], species_r[n], r[e], V, dV);
+      if (!z.skip || dV != 0) gr[e] += go[n] * dV;
+    }
+    return;
+  }
+  __shared__ double sv[ZB];
+  fp s = 0;
+  for (int64_t c = e0; c < e1; c += ZB) {
+    double V = 0, dV;
+    if (c + t < e1) {
+      d_zbl(z, species[snd[c + t]], species_r[n], r[c + t], V, dV);
+      if (dv) dv[c + t] = dV;
+    }
+    sv[t] = V;
+    __syncthreads();
+    if (t < 32) {
+#pragma unroll
+      for (int j = 0; j < ZB / 32; ++j)
+        if (c + 32 * j + t < e1) s += sv[32 * j + t];
+    }
+    __syncthreads();
+  }
+  if (t < 32) {
+    s = warp_sum(s);
+    if (t == 0) o[n] = s;
+  }
+}
+
+// ---------------------------------------------------------------- edge MLP (Att block)
+struct BasisDev {
+  int basis, n_basis, cut_p, transform, apply_cutoff;
+  fp prefactor, gcoeff, cut_rmax, tq, tp, ta, talpha;
+  const fp* bw;
+  const fp* radii;
+};
+__device__ void d_basis(const BasisDev& B, double r, int s, int t, fp* f, fp* df) {
+  double c, dc;
+  d_poly_cutoff(r, B.cut_rmax, B.cut_p, c, dc);
+  fp x = r, dx = 1;
+  if (B.transform == 1) {
+    const fp r0 = 0.5 * (B.radii[s] + B.radii[t]), u = r / r0;
+    const fp A = B.ta * pow(u, B.tq), Bq = 1 + pow(u, B.tq - B.tp);
+    const fp dA = B.ta * B.tq * pow(u, B.tq - 1) / r0;
+    const fp dB = (B.tq - B.tp) * pow(u, B.tq - B.tp - 1) / r0;
+    const fp fq = A / Bq, dfq = (dA * Bq - A * dB) / (Bq * Bq);
+    x = 1 / (1 + fq);
+    dx = -dfq * x * x;
+  } else if (B.transform == 2) {
+    const fp r0 = B.radii[s] + B.radii[t];
+    const fp p0 = 0.75 * r0, p1 = (4.0 / 3.0) * r0, m = 0.5 * (p0 + p1);
+    const fp al = B.talpha / (p1 - p0), th = tanh(al * (r - m)), sx = 0.5 * (1 + th);
+    x = p0 + (r - p0) * sx;
+    dx = sx + (r - p0) * 0.5 * al * (1 - th * th);
+  }
+  if (B.basis == 0) {
+    for (int k = 0; k < B.n_basis; ++k) {
+      const fp w = B.bw[k], wx = w * x;
+      fp b, db;
+      if (fabs(wx) < 1e-6) {
+        b = B.prefactor * w * (1 - wx * wx / 6);
+        db = B.prefactor * w * (-w * wx / 3);
+      } else {
+        b = B.prefactor * sin(wx) / x;
+        db = B.prefactor * (w * cos(wx) * x - sin(wx)) / (x * x);
+      }
+      f[k] = b;
+      df[k] = db;
+    }
+  } else if (B.basis == 1) {
+    for (int k = 0; k < B.n_basis; ++k) {
+      const fp d = x - B.bw[k];
+      f[k] = exp(B.gcoeff * d * d);
+      df[k] = 2 * B.gcoeff * d * f[k];
+    }
+  } else {
+    fp T0 = 1, T1 = x, U0 = 1, U1 = 2 * x;
+    for (int n = 1; n <= B.n_basis; ++n) {
+      f[n - 1] = T1;
+      df[n - 1] = n * U0;
+      const fp T2 = 2 * x * T1 - T0, U2 = 2 * x * U1 - U0;
+      T0 = T1; T1 = T2; U0 = U1; U1 = U2;
+    }
+  }
+  for (int k = 0; k < B.n_basis; ++k) {
+    const fp b = f[k], db = df[k] * dx;
+    if (B.apply_cutoff) {
+      f[k] = b * c;
+      df[k] = db * c + b * dc;
+    } else {
+      df[k] = db;
+    }
+  }
+}
+__global__ void k_mlp_feats(int64_t E, BasisDev B, const int32_t* snd, const int32_t* rcv,
+                            const int32_t* species, const double* r, fp* F, fp* dF,
+                            fp* cut, fp* dcut) {
+  const int64_t e = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+  d_basis(B, r[e], species[snd[e]], species[rcv[e]], F + e * B.n_basis, dF + e * B.n_basis);
+  double c, dc;
+  d_poly_cutoff(r[e], B.cut_rmax, B.cut_p, c, dc);
+  cut[e] = c;
+  dcut[e] = dc;
+}
+__global__ void k_mlp_addnodes(int64_t E, int64_t H, const int32_t* snd, const int32_t* rcv,
+                               const fp* A, const fp* Bn, fp* Z) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= E * H) return;
+  const int64_t e = i / H, k = i % H;
+  Z[i] += A[int64_t(snd[e]) * H + k] + Bn[int64_t(rcv[e]) * H + k];
+}
+__global__ void k_mlp_out(int64_t E, int64_t K, fp r_max, int apply_cutoff, const double* r,
+                          const fp* cut, const fp* Hl, fp* R) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= E * K) return;
+  const int64_t e = i / K;
+  const fp m = r[e] < r_max ? (apply_cutoff ? 1.0 : cut[e]) : 0.0;
+  R[i] = m * Hl[i];
+}
+// G = mask * GR; dE/dr += dcut * <GR, Hl> (when the cutoff multiplies the output)
+__global__ void k_mlp_gout(int64_t E, int64_t K, fp r_max, int apply_cutoff, const double* r,
+                           const fp* cut, const fp* dcut, const fp* GR,
+                           const fp* Hl, fp* G, fp* gr) {
+  const int64_t e = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+  const bool on = r[e] < r_max;
+  const fp m = on ? (apply_cutoff ? 1.0 : cut[e]) : 0.0;
+  fp acc = 0;
+  for (int64_t k = 0; k < K; ++k) {
+    G[e * K + k] = m * GR[e * K + k];
+    acc += GR[e * K + k] * Hl[e * K + k];
+  }
+  if (on && !apply_cutoff) gr[e] += dcut[e] * acc;
+}
+__global__ void k_mlp_dact(int64_t n, int fn, fp cst, const fp* Z, fp* G) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) G[i] *= cst * d_dact(fn, Z[i]);
+}
+__global__ void k_mlp_gr(int64_t E, int nb, const fp* gF, const fp* dF, fp* gr) {
+  const int64_t e = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+  fp acc = 0;
+  for (int k = 0; k < nb; ++k) acc += gF[e * nb + k] * dF[e * nb + k];
+  gr[e] += acc;
+}
+// ---- lean edge MLP (att, TM_ATT_MLP=0 disables): the output layer's GEMM writes R directly. The output mask
+// m_e (0 past r_max, cut(r) when the cutoff multiplies the output) scales the last hidden activation's rows
+// instead of the [E, K] output, so neither the [E, K] pre-activation, its copy nor the [E, K] gradients exist.
+__device__ __forceinline__ fp mlp_mask(double r, fp r_max, int apply_cutoff, fp c) {
+  return r < r_max ? (apply_cutoff ? fp(1) : c) : fp(0);
+}
+// Z (+)= A[snd] + B[rcv] (when A), then H = mask * cst * act(Z) (mask when `masked`; act < 0: identity)
+__global__ void k_mlp_act_fused(int64_t E, int64_t H, const int32_t* snd, const int32_t* rcv, const fp* A,
+                                const fp* Bn, int fn, fp cst, int masked, fp r_max, int apply_cutoff,
+                                const double* r, const fp* cut, fp* Z, fp* Hs) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= E * H) return;
+  const int64_t e = i / H, k = i % H;
+  fp z = Z[i];
+  if (A) {
+    z += A[int64_t(snd[e]) * H + k] + Bn[int64_t(rcv[e]) * H + k];
+    Z[i] = z;
+  }
+  fp h = fn >= 0 ? cst * d_act(fn, z) : z;
+  if (masked) h = mlp_mask(r[e], r_max, apply_cutoff, cut[e]) * h;
+  Hs[i] = h;
+}
+// P = dE/d(masked last hidden activation) = GR W_out^T [E, w]: G = mask * P * cst * act'(Z), and (cutoff on the
+// output) dE/dr += dcut * <P, cst * act(Z)> (= dcut * <GR, unmasked output>). One warp per edge.
+__global__ void k_mlp_gact_last(int64_t E, int w, int fn, fp cst, fp r_max, int apply_cutoff, const double* r,
+                                const fp* cut, const fp* dcut, const fp* P, const fp* Z, fp* G, fp* gr) {
+  const int64_t e = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (e >= E) return;
+  const bool on = r[e] < r_max;
+  const fp m = on ? (apply_cutoff ? fp(1) : cut[e]) : fp(0);
+  const bool want = on && !apply_cutoff;
+  fp acc = 0;
+  for (int k = lane; k < w; k += 32) {
+    const int64_t i = e * w + k;
+    const fp p = P[i], z = Z[i];
+    if (want) acc += p * (fn >= 0 ? cst * d_act(fn, z) : z);
+    fp g = m * p;
+    if (fn >= 0) g *= cst * d_dact(fn, z);
+    G[i] = g;
+  }
+  if (want) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) gr[e] += dcut[e] * acc;
+  }
+}
+// gA[n] += sum over edges sent by n; gB[n] += sum over edges received by n
+__global__ void k_mlp_gnodes(int64_t N, int64_t H, const int64_t* send_ptr, const int32_t* send_edges, int64_t sbase,
+                             const int64_t* row_ptr, const fp* G, fp* gA, fp* gB) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= N * H) return;
+  const int64_t n = i / H, k = i % H;
+  if (gA) {
+    fp a = 0;
+    for (int64_t q = send_ptr[n]; q < send_ptr[n + 1]; ++q) a += G[(sbase + send_edges[q]) * H + k];
+    gA[i] += a;
+  }
+  if (gB) {
+    fp b = 0;
+    for (int64_t e = row_ptr[n]; e < row_ptr[n + 1]; ++e) b += G[e * H + k];
+    gB[i] += b;
+  }
+}
+// ---------------------------------------------------------------- exact radial MLP
+// radial="exact", or the fallback when the spline tables exceed the budget: the radial MLP of RadialOp::exact
+// evaluated per edge on the device, in forward mode in r. A [2 Ne, w] activation holds the values in rows
+// [0, Ne) and their d/dr in rows [Ne, 2 Ne), so one GEMM per layer carries both. The result is materialised
+// as Wm = R[E, n_out] and dWm = dR/dr for the conv's materialised-weight path and edge_sum.
+__device__ __forceinline__ fp warp_allsum(fp v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+// layer input: [basis (with the cutoff when apply_cutoff), src[Z_s], tgt[Z_t]] and its d/dr (pair inputs are
+// constant in r)
+__global__ void k_rex_in(int64_t Ne, BasisDev B, const int32_t* snd, const int32_t* rcv, const int32_t* species,
+                         const double* r, int pw, const fp* src, const fp* tgt, int w, fp* X,
+                         const int64_t* row_ptr, int64_t nrow, const int32_t* species_r, int64_t ebase) {
+  const int64_t e = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= Ne) return;
+  // without a receiver array (tiled geometry): the receiver is the view row holding global edge ebase + e
+  const int s = species[snd[e]], t = rcv ? species[rcv[e]] : species_r[csr_row(row_ptr, nrow, ebase + e)];
+  fp* h = X + e * w;
+  fp* d = X + (Ne + e) * w;
+  d_basis(B, r[e], s, t, h, d);
+  for (int k = 0; k < pw; ++k) {
+    h[B.n_basis + k] = src[s * pw + k];
+    h[B.n_basis + pw + k] = tgt[t * pw + k];
+    d[B.n_basis + k] = d[B.n_basis + pw + k] = 0;
+  }
+}
+struct RexLayerDev {
+  const fp *b, *lng, *lnb;  // bias, LayerNorm scale and shift (each optional)
+  fp eps, cst;
+  int act;
+};
+// The output cutoff folded into the input rows of a group's last (plain linear) layer, so that its GEMM writes the
+// final weights: fold 1 zeroes rows past r_cut (the basis carries the cutoff), fold 2 multiplies by
+// the cutoff c(r) in forward mode (x' = c x, dx' = c dx + c' x), as k_rex_out does after the layer.
+struct RexFold {
+  const double* r = nullptr;
+  double r_cut = 0;
+  int cut_p = 0, mode = 0;  // 0 none, 1 zero past r_cut, 2 multiply by the cutoff
+};
+__device__ __forceinline__ void rex_fold(const RexFold& F, int64_t e, fp& v, fp& dv) {
+  if (!F.mode) return;
+  const double re = F.r[e];
+  if (re >= F.r_cut) {
+    v = dv = 0;
+  } else if (F.mode == 2) {
+    double c, dc;
+    d_poly_cutoff(re, F.r_cut, F.cut_p, c, dc);
+    dv = dv * fp(c) + v * fp(dc);
+    v = v * fp(c);
+  }
+}
+// bias and activation (no LayerNorm) with their forward-mode derivatives, in place on Z: one thread per element
+// (der 0: the values only, rows [Ne, 2 Ne) are neither read nor written; TM_REX_VALUES)
+__global__ void k_rex_act(int64_t Ne, int w, RexLayerDev L, RexFold F, fp* Z, int der) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= Ne * w) return;
+  const int64_t e = i / w;
+  const int o = int(i - e * w);
+  fp v = Z[i] + (L.b ? L.b[o] : fp(0)), dv = der ? Z[Ne * w + i] : fp(0);
+  if (L.act >= 0) {
+    dv = L.cst * d_dact(L.act, v) * dv;
+    v = L.cst * d_act(L.act, v);
+  }
+  rex_fold(F, e, v, dv);
+  Z[i] = v;
+  if (der) Z[Ne * w + i] = dv;
+}
+// bias, LayerNorm and activation with their forward-mode derivatives, in place on Z (one warp per edge)
+__global__ void k_rex_layer(int64_t Ne, int w, RexLayerDev L, RexFold F, fp* Z, int der) {
+  const int64_t e = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (e >= Ne) return;
+  fp* z = Z + e * w;
+  fp* dz = der ? Z + (Ne + e) * w : nullptr;  // (der 0: values only)
+  fp mu = 0, dmu = 0, inv = 1, cov = 0;
+  if (L.lng) {
+    for (int o = lane; o < w; o += 32) {
+      mu += z[o] + (L.b ? L.b[o] : fp(0));
+      if (der) dmu += dz[o];
+    }
+    mu = warp_allsum(mu) / w;
+    dmu = warp_allsum(dmu) / w;
+    fp var = 0;
+    for (int o = lane; o < w; o += 32) {
+      const fp c = z[o] + (L.b ? L.b[o] : fp(0)) - mu;
+      var += c * c;
+      if (der) cov += c * (dz[o] - dmu);
+    }
+    var = warp_allsum(var) / w;
+    cov = warp_allsum(cov) / w;
+    inv = fp(1) / sqrt(var + L.eps);
+  }
+  for (int o = lane; o < w; o += 32) {
+    fp v = z[o] + (L.b ? L.b[o] : fp(0)), dv = der ? dz[o] : fp(0);
+    if (L.lng) {
+      const fp xh = (v - mu) * inv;
+      const fp dxh = (dv - dmu) * inv - xh * cov * inv * inv;
+      v = xh * L.lng[o] + L.lnb[o];
+      dv = dxh * L.lng[o];
+    }
+    if (L.act >= 0) {
+      dv = L.cst * d_dact(L.act, v) * dv;
+      v = L.cst * d_act(L.act, v);
+    }
+    rex_fold(F, e, v, dv);
+    z[o] = v;
+    if (der) dz[o] = dv;
+  }
+}
+// a group's columns: post tanh(x^2), the output cutoff (when the basis carries none), zero past r_cut
+__global__ void k_rex_out(int64_t Ne, int w, int ncol, int64_t col, int64_t n_out, int post, int apply_cutoff,
+                          int cut_p, double r_cut, const double* r, const fp* X, fp* Wm, fp* dWm) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= Ne * ncol) return;
+  const int64_t e = i / ncol, o = i % ncol;
+  fp v = X[e * w + o], dv = dWm ? X[(Ne + e) * w + o] : fp(0);  // (dWm null: values only)
+  if (post == 1) {
+    const fp tt = tanh(v * v);
+    dv = (1 - tt * tt) * 2 * v * dv;
+    v = tt;
+  }
+  const double re = r[e];
+  if (!apply_cutoff) {
+    double c, dc;
+    d_poly_cutoff(re, r_cut, cut_p, c, dc);
+    dv = dv * fp(c) + v * fp(dc);
+    v = v * fp(c);
+  }
+  if (re >= r_cut) v = dv = 0;  // inactive edge (Verlet skin), as RadialOp::eval
+  Wm[e * n_out + col + o] = v;
+  if (dWm) dWm[e * n_out + col + o] = dv;
+}
+
+#include "cuda_table_device.cuh"
+
+// ============================================================================ ops
+
+struct CRadial : COp {
+  CudaRadial R;
+  // exact mode: device copies of the MLP and the basis. The forward-mode activations [2 chunk, max_width] (twice:
+  // input and output of a layer) live in the engine's shared E.rex_scratch, evaluated chunk by chunk of edges
+  struct DLayer {
+    DBuf<fp> W, b, lng, lnb;
+    RexLayerDev L{};
+  };
+  struct DGroup {
+    std::vector<DLayer> layers;
+    DBuf<fp> src, tgt;
+  };
+  std::vector<DGroup> dg;
+  BasisDev B{};
+  DBuf<fp> bw, radii;
+  bool uploaded = false;
+  explicit CRadial(const Params& p) : R(p) { R.owner = this; }
+  size_t workspace_bytes() const override { return (R.Wm.n + R.dWm.n + R.Vm.n + R.dVm.n) * sizeof(fp); }
+  // edges per chunk of the forward: the two activation buffers stay within 1 GiB (TM_REX_CHUNK: edges, for tests).
+  // 1 GiB chunks cost a few percent at most against none; smaller chunks cost more.
+  static int64_t chunk_edges(int64_t mw) {
+    static const int64_t env = env_int("TM_REX_CHUNK", 0);
+    if (env > 0) return env;
+    return std::max<int64_t>(1024, (int64_t(1) << 30) / (4 * std::max<int64_t>(mw, 1) * int64_t(sizeof(fp))));
+  }
+  void declare(CudaEngineImpl& E) override {
+    auto& v = E.val(out);
+    v.kind = Kind::Edge;
+    v.cols = 0;
+    v.provider = &R;
+  }
+  void upload_exact() {
+    if (uploaded) return;
+    const RadialOp& h = R.host;
+    if (!h.bw.empty()) bw.upload(h.bw);
+    if (!h.radii.empty()) radii.upload(h.radii);
+    B.basis = h.basis; B.n_basis = int(h.n_basis); B.cut_p = h.cut_p; B.transform = h.transform;
+    B.apply_cutoff = h.apply_cutoff; B.prefactor = h.prefactor; B.gcoeff = h.gcoeff;
+    B.cut_rmax = h.cut_rmax; B.tq = h.tq; B.tp = h.tp; B.ta = h.ta;
+    B.talpha = h.talpha; B.bw = bw.p; B.radii = radii.p;
+    dg.clear();
+    dg.resize(h.groups.size());
+    for (size_t g = 0; g < h.groups.size(); ++g) {
+      const Group& G = h.groups[g];
+      if (G.pair_inputs) {
+        dg[g].src.upload(G.src);
+        dg[g].tgt.upload(G.tgt);
+      }
+      dg[g].layers.resize(G.layers.size());
+      for (size_t j = 0; j < G.layers.size(); ++j) {
+        const Layer& L = G.layers[j];
+        DLayer& D = dg[g].layers[j];
+        D.W.upload(L.W);
+        if (!L.b.empty()) D.b.upload(L.b);
+        if (!L.ln_g.empty()) {
+          D.lng.upload(L.ln_g);
+          D.lnb.upload(L.ln_b);
+        }
+        D.L.b = L.b.empty() ? nullptr : D.b.p;
+        D.L.lng = L.ln_g.empty() ? nullptr : D.lng.p;
+        D.L.lnb = L.ln_g.empty() ? nullptr : D.lnb.p;
+        D.L.eps = fp(L.ln_eps);
+        D.L.cst = fp(L.cst);
+        D.L.act = L.act;
+      }
+    }
+    uploaded = true;  // only after every upload that can throw: a failed upload leaves the next call to retry
+  }
+  void prepare(CudaEngineImpl& E) override {
+    // fp64 planes (TM_SPLINE_PLANES, default on; W3): row q holds [n_out] (a, b) pairs, then [n_out] (c, d) pairs
+    static const bool planes_env = env_on("TM_SPLINE_PLANES");
+    const bool planes = std::is_same_v<fp, double> && planes_env;
+    // The tables are built on the GPU by default, straight into the device layout (cuda_table_device.cuh; not
+    // bit-identical to the host build). TM_TABLE_DEVICE=0: the host build (A/B and fallback). Read at every
+    // preparation, so a test can build both in one process.
+    bool dev = false;
+    if (env_on("TM_TABLE_DEVICE") && E.opt.spline) {
+      R.table = DBuf<fp>();  // the old table first
+      try {
+        dev = build_tables_device<fp>(E, R.host, E.spline_err, R.table, planes);
+      } catch (const cuda_detail::OutOfMemory&) {  // its scratch did not fit: the host build
+        R.table = DBuf<fp>();
+        if (env_flag("TM_DEBUG")) fprintf(stderr, "radial: device table build out of memory, building on the host\n");
+      }
+    }
+    // incremental: a larger element set reuses the host rows of the pairs it has (R.host.table stays on
+    // the host after the upload; a device build above empties it); the whole table is still laid out and uploaded again
+    if (!dev)
+      R.host.prepare_tables(E.n_elements, E.opt, E.present, E.spline_err, std::is_same_v<fp, float>,
+                            RadialOp::pair_grid_enabled(), true);
+    if (std::string n = R.host.fallback_notice; !n.empty()) {  // the CPU's slowdown figure does not apply here
+      if (const size_t at = n.find(RadialOp::kExactCostCpu), close = n.find(')', at);
+          at != std::string::npos && close != std::string::npos) {
+        char mem[320];
+        snprintf(mem, sizeof mem,
+                 "about 2x on MACE-OMAT-0 medium on an A100, and it keeps the radial weights and their r "
+                 "derivatives of every edge on the GPU in an untiled call: %.1f KB per edge for this radial "
+                 "function; tiled calls hold them for one tile at a time)",
+                 2.0 * double(R.host.n_out) * double(sizeof(fp)) / 1024.0);
+        n.replace(at, close + 1 - at, mem);
+      }
+      E.notify(n);
+    }
+    if (!R.host.accuracy_notice.empty()) E.notify(R.host.accuracy_notice);
+    if (!R.host.storage_notice.empty()) E.notify(R.host.storage_notice);
+    const bool exact = !R.host.use_spline;
+    if (exact != R.exact) E.plan_key[0] = -1;  // the exact MLP reads graph-sized geometry (no geometry tiles)
+    R.exact = exact;
+    DSpline& s = R.sp;
+    s = DSpline{};
+    s.n_out = R.host.n_out;
+    s.n_el = R.host.n_el;
+    s.r_cut = R.host.cut_rmax;
+    if (exact) {
+      R.table = DBuf<fp>();
+      upload_exact();
+      return;
+    }
+    R.Wm = DBuf<fp>();
+    R.dWm = DBuf<fp>();
+    R.Vm = DBuf<fp>();
+    R.dVm = DBuf<fp>();
+    R.lazy = false;
+    R.v_stamp = -1;
+    s.cstride = planes ? 2 : 4;
+    s.cdoff = planes ? 2 * R.host.n_out : 2;
+    if (!dev) {  // host rows are [4][n_out]; the device keeps [n_out][4] (one vector load per column; fp64: planes)
+      const auto t_il0 = std::chrono::steady_clock::now();
+      const int64_t no = R.host.n_out, rows = no ? int64_t(R.host.table.size()) / (4 * no) : 0;
+      auto dix = [no, planes](int64_t q, int64_t c, int k) -> size_t {
+        return planes ? size_t(q * 4 * no + (k >> 1) * 2 * no + c * 2 + (k & 1)) : size_t((q * no + c) * 4 + k);
+      };
+      // TM_TABLE_PAR=0 (A/B): the serial interleave into a zeroed vector plus the converting copy of
+      // DBuf::upload(vector). Default: one uninitialised device-typed buffer filled by the rows in parallel
+      // (MACE-OMAT-0 medium, three elements: 871 MB in fp32, three serial passes before).
+      static const bool par = env_on("TM_TABLE_PAR");
+      if (par) {
+        const size_t n = R.host.table.size();
+        std::unique_ptr<fp[]> il(new fp[n]);
+        const auto* src = R.host.table.data();
+        fp* dst = il.get();
+#ifdef TURBOMACE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t q = 0; q < rows; ++q)
+          for (int64_t c = 0; c < no; ++c)
+            for (int k = 0; k < 4; ++k) dst[dix(q, c, k)] = fp(src[size_t((q * 4 + k) * no + c)]);
+        R.table.upload(il.get(), n);
+      } else {
+        std::vector<std::decay_t<decltype(R.host.table[0])>> il(R.host.table.size());
+        for (int64_t q = 0; q < rows; ++q)
+          for (int64_t c = 0; c < no; ++c)
+            for (int k = 0; k < 4; ++k) il[dix(q, c, k)] = R.host.table[size_t((q * 4 + k) * no + c)];
+        R.table.upload(il);
+      }
+      if (env_flag("TM_PROFILE"))
+        fprintf(stderr, "spline tables: device layout + upload %.1f ms (%.0f MB)\n",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_il0).count(),
+                double(R.host.table.size()) * sizeof(fp) / 1048576.0);
+    }
+    R.pair_table.upload(R.host.pair_table);
+    s.table = R.table.p;
+    s.pair_table = R.pair_table.p;
+    s.n_int = R.host.n_int;
+    s.seg_len = R.host.seg_len;
+    s.inv_seg_len = R.host.inv_seg_len;
+    for (int k = 0; k <= RadialOp::kSeg; ++k) s.seg_start[k] = R.host.seg_start[k];
+    for (int k = 0; k < RadialOp::kSeg; ++k) {
+      s.seg_n[k] = R.host.seg_n[k];
+      s.seg_inv_h[k] = R.host.seg_inv_h[k];
+    }
+    if (R.host.per_pair) {
+      static_assert(sizeof(RadialOp::PairSeg) == sizeof(double2));
+      R.pseg.upload(reinterpret_cast<const double2*>(R.host.pseg_rec.data()), R.host.pseg_rec.size());
+      s.pseg = R.pseg.p;
+      s.pseg_len = R.host.pseg_len;
+      s.inv_pseg_len = R.host.inv_pseg_len;
+      s.nsp = R.host.nsp;
+    }
+  }
+  // A group is "direct" (TM_REX_DIRECT=0 disables) when it has at least two layers, its last layer is
+  // a plain linear map (no bias, LayerNorm or activation) and it has no post function: the output cutoff is folded
+  // into the previous layer's rows (RexFold) and the last GEMM writes straight into Wm/dWm, so neither the
+  // [2 chunk, ncol] layer output in the scratch nor the k_rex_out pass over it remain, and the scratch only holds
+  // the hidden widths (much larger chunks in the same 1 GiB).
+  static bool direct_on() {
+    static const bool on = env_on("TM_REX_DIRECT");
+    return on;
+  }
+  static bool direct(const Group& G) {
+    if (!direct_on() || G.layers.size() < 2 || G.post != 0) return false;
+    const Layer& L = G.layers.back();
+    return L.b.empty() && L.ln_g.empty() && L.act < 0 && L.n_out == G.ncol;
+  }
+  // widest activation a chunk keeps in the scratch
+  static int64_t scratch_width(const RadialOp& h) {
+    if (!direct_on()) return h.max_width;
+    int64_t mw = 1;
+    for (const Group& G : h.groups) {
+      mw = std::max(mw, h.n_basis + 2 * G.pair_w);
+      for (size_t j = 0; j < G.layers.size(); ++j)
+        if (j + 1 < G.layers.size() || !direct(G)) mw = std::max(mw, G.layers[j].n_out);
+    }
+    return mw;
+  }
+  void forward(CudaEngineImpl& E) override {
+    ++R.stamp;  // new geometry: per-view weights held from an earlier call are stale
+    if (!R.exact) return;
+    // a tiled call (TM_REX_VIEW): the consumers materialise their own groups per view (rex_view)
+    R.lazy = rex_view_on() && !E.tsegs.empty();
+    if (R.lazy) {
+      R.Wm = DBuf<fp>();
+      R.dWm = DBuf<fp>();
+      return;
+    }
+    R.Vm = DBuf<fp>();
+    R.dVm = DBuf<fp>();
+    const int64_t Ne = E.gv.E, no = R.host.n_out;
+    if (Ne == 0) return;
+    if (!E.gv.r.p || !E.gv.receiver.p)
+      throw std::runtime_error("exact radial MLP: graph-sized edge geometry is not available");
+    R.Wm.ensure(size_t(Ne * no));
+    R.dWm.ensure(size_t(Ne * no));
+    run(E, 0, Ne, R.Wm.p, R.dWm.p, no, 0, 0, dg.size(), true);
+  }
+  // groups covering columns [c0, c1): the first and one past the last, and the column range they span
+  void groups_of(int64_t c0, int64_t c1, size_t& g0, size_t& g1, int64_t& lo, int64_t& hi) const {
+    const auto& gs = R.host.groups;
+    g0 = gs.size();
+    g1 = 0;
+    lo = R.host.n_out;
+    hi = 0;
+    for (size_t g = 0; g < gs.size(); ++g)
+      if (gs[g].col < c1 && gs[g].col + gs[g].ncol > c0) {
+        g0 = std::min(g0, g);
+        g1 = g + 1;
+      }
+    for (size_t g = g0; g < g1; ++g) {
+      lo = std::min(lo, gs[g].col);
+      hi = std::max(hi, gs[g].col + gs[g].ncol);
+    }
+  }
+  // per-view weights: columns [c0, c1) widened to whole groups, for the edges of the current view
+  WSrc view(CudaEngineImpl& E, int64_t c0, int64_t c1) {
+    size_t g0, g1;
+    int64_t lo, hi;
+    groups_of(c0, c1, g0, g1, lo, hi);
+    const bool full = E.gv.n0 == 0 && E.gv.N == E.g.N;
+    const int64_t e0 = full ? 0 : E.row_ptr_h[size_t(E.gv.n0)];
+    const int64_t ne = (full ? E.g.E : E.row_ptr_h[size_t(E.gv.n0 + E.gv.N)]) - e0;
+    const int64_t w = std::max<int64_t>(hi - lo, 0);
+    // the tiled forward pass needs the values only (TM_REX_VALUES=0: values and dW/dr, as the backward passes)
+    const bool der = !(E.rex_values && values_on());
+    if (!(R.v_stamp == R.stamp && R.v_e0 == e0 && R.v_ne == ne && R.v_c0 == lo && R.v_c1 == hi && (R.v_der || !der))) {
+      R.Vm.ensure(size_t(std::max<int64_t>(ne * w, 1)));
+      R.dVm.ensure(size_t(std::max<int64_t>(ne * w, 1)));
+      if (ne > 0 && w > 0) {
+        if (!E.gv.r.p || !E.gv.sender.p)
+          throw std::runtime_error("exact radial MLP: the view's edge geometry is not available");
+        run(E, e0, ne, R.Vm.p, R.dVm.p, w, lo, g0, g1, der);
+      }
+      R.v_der = der;
+      R.v_stamp = R.stamp;
+      R.v_e0 = e0;
+      R.v_ne = ne;
+      R.v_c0 = lo;
+      R.v_c1 = hi;
+    }
+    WSrc ws;
+    ws.Wm = R.Vm.p - (e0 * w + lo);  // (global edge id, absolute column, as the materialised Wm)
+    ws.dWm = R.v_der ? R.dVm.p - (e0 * w + lo) : nullptr;
+    ws.wstride = w;
+    return ws;
+  }
+  // the MLP's GEMMs: fp32 on the 3xTF32 tensor-core kernel (tc_gemm, TM_REX_TC), else cuBLAS
+  static void rgemm(CudaEngineImpl& E, int64_t m, int64_t n, int64_t k, const fp* A, const fp* B, fp* C, int64_t ldc) {
+    if (!tc_gemm(E, m, n, k, A, B, C, ldc)) E.gemm(false, false, m, n, k, 1.0, A, k, B, n, 0.0, C, ldc);
+  }
+  static bool values_on() {
+    static const bool on = env_on("TM_REX_VALUES");
+    return on;
+  }
+  // The MLP of groups [g0, g1) for global edges [ebase, ebase + Ne) of the view, written as Wm[(e - ebase) * ld + col -
+  // coff] (and dWm) for absolute columns col; der false: the values only (GEMMs over the value rows, no dWm)
+  void run(CudaEngineImpl& E, int64_t ebase, int64_t Ne, fp* Wm, fp* dWm, int64_t ld, int64_t coff, size_t g0,
+           size_t g1, bool der) {
+    const int64_t mw = scratch_width(R.host);
+    const int64_t chunk = std::min(Ne, chunk_edges(mw)), half = 2 * chunk * mw;
+    // groups without pair inputs share one basis input [2 chunk, n_basis] (TM_REX_DIRECT=0: per group, as before)
+    const int64_t nb = R.host.n_basis, shared_in = direct_on() ? 2 * chunk * nb : 0;
+    E.rex_scratch.ensure(size_t(2 * half + shared_in));
+    fp* const P = E.rex_scratch.p;
+    fp* const Q = E.rex_scratch.p + half;
+    fp* const Bin = E.rex_scratch.p + 2 * half;
+    for (int64_t k = 0; k < Ne; k += chunk) {
+      const int64_t n = std::min(chunk, Ne - k), e0 = ebase + k;  // global edges [e0, e0 + n)
+      const double* r = E.gv.r.p + e0;
+      fp* const Wo = Wm + k * ld - coff;  // (row of the chunk's first edge, absolute columns)
+      fp* const dWo = dWm + k * ld - coff;
+      bool have_in = false;
+      for (size_t g = g0; g < g1; ++g) {
+        const Group& G = R.host.groups[g];
+        const bool dir = direct(G);
+        int w = int(R.host.n_basis + 2 * G.pair_w);
+        const bool share = shared_in && G.pair_w == 0 && !G.layers.empty();
+        fp* const in = share ? Bin : P;
+        if (!share || !have_in)
+          k_rex_in<<<nblocks(n, 128), 128, 0, E.stream>>>(
+              n, B, E.gv.sender.p + e0, E.gv.receiver.p ? E.gv.receiver.p + e0 : nullptr, E.gv.species_all.p, r,
+              int(G.pair_w), dg[g].src.p, dg[g].tgt.p, w, in, E.gv.row_ptr.p, E.gv.N, E.gv.species.p, e0);
+        have_in = have_in || share;
+        fp* x = in;
+        fp* z = Q;
+        const size_t nl = G.layers.size();
+        for (size_t j = 0; j < nl; ++j) {
+          const int wo = int(G.layers[j].n_out);
+          const Layer& L = G.layers[j];
+          if (dir && j + 1 == nl) {  // values into Wm, d/dr into dWm (row stride ld)
+            rgemm(E, n, wo, w, x, dg[g].layers[j].W.p, Wo + G.col, ld);
+            if (der) rgemm(E, n, wo, w, x + n * w, dg[g].layers[j].W.p, dWo + G.col, ld);
+            break;
+          }
+          rgemm(E, der ? 2 * n : n, wo, w, x, dg[g].layers[j].W.p, z, wo);
+          RexFold F;
+          if (dir && j + 2 == nl) {  // input of the last layer
+            F.r = r;
+            F.r_cut = R.host.cut_rmax;
+            F.cut_p = R.host.cut_p;
+            F.mode = R.host.apply_cutoff ? 1 : 2;
+          }
+          if (!L.ln_g.empty() || !direct_on())
+            k_rex_layer<<<nblocks(n * 32, 128), 128, 0, E.stream>>>(n, wo, dg[g].layers[j].L, F, z, der ? 1 : 0);
+          else if (!L.b.empty() || L.act >= 0 || F.mode)  // nothing to do for a plain linear layer
+            k_rex_act<<<nblocks(n * wo, 256), 256, 0, E.stream>>>(n, wo, dg[g].layers[j].L, F, z, der ? 1 : 0);
+          x = z;  // the next layer's output goes to the other buffer (never the shared input)
+          z = z == P ? Q : P;
+          w = wo;
+        }
+        if (!dir)
+          k_rex_out<<<nblocks(n * G.ncol, 256), 256, 0, E.stream>>>(
+              n, w, int(G.ncol), G.col, ld, G.post, R.host.apply_cutoff, R.host.cut_p, R.host.cut_rmax, r, x, Wo,
+              der ? dWo : nullptr);
+      }
+    }
+  }
+};
+
+struct CEdgeSum : COp {
+  int64_t col;
+  explicit CEdgeSum(const Params& p) : col(p.i("col")) {}
+  void prepare(CudaEngineImpl& E) override {  // (per-view weights: the planner sizes the widest column range)
+    rex_register(*static_cast<CudaRadial*>(E.val(in[0]).provider), col, col + 1);
+  }
+  const CudaRadial& rad(CudaEngineImpl& E) const { return *static_cast<CudaRadial*>(E.val(in[0]).provider); }
+  const fp* wm(CudaEngineImpl& E) const { return rad(E).exact ? rad(E).Wm.p : nullptr; }
+  const fp* dwm(CudaEngineImpl& E) const { return rad(E).exact ? rad(E).dWm.p : nullptr; }
+  // the weights k_edge_sum reads: graph-sized Wm/dWm (untiled), this view's (TM_REX_VIEW; the table's n_out
+  // is the row stride), or none (spline)
+  std::pair<DSpline, WSrc> weights(CudaEngineImpl& E) const {
+    auto& R = *static_cast<CudaRadial*>(E.val(in[0]).provider);
+    DSpline s = R.sp;
+    WSrc w;
+    if (R.exact && R.lazy) {
+      w = rex_view(E, R, col, col + 1);
+      s.n_out = w.wstride;
+    } else if (R.exact) {
+      w.Wm = R.Wm.p;
+      w.dWm = R.dWm.p;
+    }
+    return {s, w};
+  }
+  void declare(CudaEngineImpl& E) override {
+    E.val(out).kind = Kind::NodeScalar;
+    E.val(out).cols = 1;
+  }
+  void forward(CudaEngineImpl& E) override;  // after CNodeDiv (its consumer may do this forward)
+  bool bwd_done = false;  // set by the consuming node_div when it did this backward (fused, this call only)
+  void backward(CudaEngineImpl& E) override {
+    if (bwd_done) {
+      bwd_done = false;
+      return;
+    }
+    const auto ew = weights(E);
+    if (E.alch) {  // alchemical edge weights
+      k_edge_sum_alch<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(
+          E.gv.N, ew.first, ew.second.Wm, ew.second.dWm, col, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+          E.gv.species.p, E.gv.r.p, E.alch_we.p, E.val(out).grad.p, nullptr, E.val(E.r_id).grad.p, E.alch_ge.p);
+      return;
+    }
+    k_edge_sum<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(
+        E.gv.N, ew.first, ew.second.Wm, ew.second.dWm, col, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+        E.gv.species.p, E.gv.r.p, E.val(out).grad.p, nullptr, E.val(E.r_id).grad.p);
+  }
+};
+
+struct CNodeDiv : COp {
+  fp a, b;
+  DBuf<int64_t> boff, bw;
+  int nb = 0;
+  explicit CNodeDiv(const Params& p) : a(p.f("a")), b(p.f("b")) {}
+  void bwd_reads(std::vector<int>& v) const override {
+    v.push_back(in[1]);
+    v.push_back(out);
+  }
+  void declare(CudaEngineImpl& E) override {
+    E.val(out).kind = Kind::NodeFeat;
+    E.val(out).ir = E.val(in[0]).ir;
+    std::vector<int64_t> o, w;
+    for (size_t k = 0; k < E.val(in[0]).ir.b.size(); ++k) {
+      o.push_back(E.val(in[0]).ir.b[k].off);
+      w.push_back(E.val(in[0]).ir.block_dim(int(k)));
+    }
+    nb = int(o.size());
+    boff.upload(o);
+    bw.upload(w);
+    // vectorised kernels when every block offset and width is a multiple of the vector width
+    static const bool vec_on = [] { const char* v = std::getenv("TM_NODE_DIV"); return !(v && std::string(v) == "0"); }();
+    vb.nb = 0;
+    bool ok = vec_on && nb <= kNdMaxBlocks;
+    for (int k = 0; ok && k < nb; ++k) ok = o[size_t(k)] % kV == 0 && w[size_t(k)] % kV == 0;
+    if (ok) {
+      vb.nb = nb;
+      for (int k = 0; k < nb; ++k) {
+        vb.off[k] = o[size_t(k)] / kV;
+        vb.w[k] = w[size_t(k)] / kV;
+      }
+    }
+  }
+  static constexpr int kV = std::is_same_v<fp, float> ? 4 : 2;
+  // rho's producer when its backward can run inside this op's backward: TM_NODE_DIV unset or 2, rho made by an
+  // edge_sum and read by no other op, an untiled plan (one view of the graph for both ops) and no halo
+  CEdgeSum* fused_edge_sum(CudaEngineImpl& E);
+  // the same for the forward: also no checkpoint replay (a replayed edge_sum must compute rho itself) and the
+  // vectorised kernel's alignment
+  CEdgeSum* fuse_fwd(CudaEngineImpl& E) {
+    if (!vb.nb || E.checkpoint || !al(E.val(in[0]).data.p) || !al(E.val(out).data.p)) return nullptr;
+    return fused_edge_sum(E);
+  }
+  static NdEdgeSum es_args(CudaEngineImpl& E, const CEdgeSum& es) {
+    NdEdgeSum p;
+    p.Wm = es.wm(E);
+    p.dWm = es.dwm(E);
+    p.col = es.col;
+    p.row_ptr = E.gv.row_ptr.p;
+    p.snd = E.gv.sender.p;
+    p.species = E.gv.species_all.p;
+    p.species_r = E.gv.species.p;
+    p.r = E.gv.r.p;
+    p.gr = E.val(E.r_id).grad.p;
+    return p;
+  }
+  NdBlocks vb{};
+  static bool al(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+  void forward(CudaEngineImpl& E) override {
+    if (E.gv.N == 0) return;
+    const fp* x = E.val(in[0]).data.p;
+    fp* y = E.val(out).data.p;
+    if (vb.nb && al(x) && al(y)) {
+      if (CEdgeSum* es = fuse_fwd(E)) {
+        k_node_div_es_v<kV><<<unsigned(E.gv.N), 128, 0, E.stream>>>(E.gv.N, vb, a, b, E.val(in[1]).data.p, x, y,
+                                                                     spline_of(E, es->in[0]), es_args(E, *es));
+        return;
+      }
+      k_node_div_v<kV><<<unsigned(E.gv.N), 128, 0, E.stream>>>(E.gv.N, vb, a, b, E.val(in[1]).data.p, x, y);
+      return;
+    }
+    k_node_div<<<unsigned(E.gv.N), 128, 0, E.stream>>>(E.gv.N, nb, boff.p, bw.p, a, b,
+                                                          E.val(in[1]).data.p, x, y);
+  }
+  void backward(CudaEngineImpl& E) override {
+    DValue& X = E.val(in[0]);
+    DValue& Rho = E.val(in[1]);
+    if (E.gv.N == 0) return;
+    fp* gx = X.needs_grad ? X.grad.p : nullptr;
+    if (vb.nb && al(E.val(out).data.p) && al(E.val(out).grad.p) && (!gx || al(gx))) {
+      CEdgeSum* es = fused_edge_sum(E);
+      if (es && Rho.needs_grad) {
+        k_node_div_bwd_v<kV, true><<<unsigned(E.gv.N), 128, 0, E.stream>>>(
+            E.gv.N, vb, a, b, Rho.data.p, E.val(out).data.p, E.val(out).grad.p, gx, Rho.grad.p, ovw(0),
+            spline_of(E, es->in[0]), es_args(E, *es));
+        es->bwd_done = true;
+        return;
+      }
+      k_node_div_bwd_v<kV><<<unsigned(E.gv.N), 128, 0, E.stream>>>(
+          E.gv.N, vb, a, b, Rho.data.p, E.val(out).data.p, E.val(out).grad.p, gx,
+          Rho.needs_grad ? Rho.grad.p : nullptr, ovw(0), DSpline{}, NdEdgeSum{});
+      return;
+    }
+    k_node_div_bwd<<<unsigned(E.gv.N), 128, 0, E.stream>>>(
+        E.gv.N, nb, boff.p, bw.p, a, b, Rho.data.p, E.val(out).data.p, E.val(out).grad.p,
+        X.needs_grad ? X.grad.p : nullptr, Rho.needs_grad ? Rho.grad.p : nullptr, ovw(0));
+  }
+  bool may_overwrite(int q) const override { return q == 0 && in[0] != in[1]; }
+};
+
+CEdgeSum* CNodeDiv::fused_edge_sum(CudaEngineImpl& E) {
+  static const bool on = [] { const char* v = std::getenv("TM_NODE_DIV"); return !v || std::string(v) != "1"; }();
+  // (alchemical edge weights: the edge_sum op runs its weighted kernels itself)
+  if (!on || !E.tsegs.empty() || E.alch) return nullptr;
+  CEdgeSum* es = nullptr;
+  int uses = 0;
+  for (auto& op : E.ops) {
+    if (op->out == in[1]) es = dynamic_cast<CEdgeSum*>(op.get());
+    for (int v : op->in) uses += v == in[1];
+  }
+  return uses == 1 ? es : nullptr;
+}
+
+void CEdgeSum::forward(CudaEngineImpl& E) {
+  bwd_done = false;
+  for (auto& op : E.ops)  // the consuming node_div computes rho itself (TM_NODE_DIV=2)
+    if (auto* nd = dynamic_cast<CNodeDiv*>(op.get()); nd && nd->in[1] == out && nd->fuse_fwd(E) == this) return;
+  const auto ew = weights(E);
+  if (E.alch) {  // alchemical edge weights
+    k_edge_sum_alch<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(
+        E.gv.N, ew.first, ew.second.Wm, ew.second.dWm, col, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+        E.gv.species.p, E.gv.r.p, E.alch_we.p, nullptr, E.val(out).data.p, nullptr, nullptr);
+    return;
+  }
+  k_edge_sum<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(
+      E.gv.N, ew.first, ew.second.Wm, ew.second.dWm, col, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+      E.gv.species.p, E.gv.r.p, nullptr, E.val(out).data.p, nullptr);
+}
+
+struct CZbl : COp {
+  ZblParams z{};
+  DBuf<double> radii, Z;
+  DBuf<ZblPair> pairs;
+  explicit CZbl(const Params& p) {
+    const auto& c = p.reals("c");
+    for (int k = 0; k < 4; ++k) z.c[k] = c[k];
+    z.p = int(p.i("p"));
+    z.a_exp = p.f("a_exp");
+    z.a_pref = p.f("a_prefactor");
+    z.skip = env_on("TM_ZBL_SKIP");
+    radii.upload(p.reals("radii"));
+    Z.upload(p.reals("Z"));
+    z.radii = radii.p;
+    z.Z = Z.p;
+    z.nel = int(p.reals("Z").size());
+    if (env_on("TM_ZBL_TABLE") && z.nel > 0) {  // the per-pair table (TM_ZBL_TABLE=0: per edge, A/B, same bits)
+      pairs.ensure(size_t(z.nel) * size_t(z.nel));
+      k_zbl_pairs<<<unsigned((z.nel * z.nel + 127) / 128), 128>>>(z, pairs.p);
+      CK(cudaGetLastError());
+      CK(cudaDeviceSynchronize());
+      z.pairs = pairs.p;
+    }
+  }
+  void declare(CudaEngineImpl& E) override {
+    E.val(out).kind = Kind::NodeScalar;
+    E.val(out).cols = 1;
+    z.r_cut = E.r_max;
+  }
+  // TM_ZBL_BLOCK: 0 the warp-per-node kernel, 1 the block-per-node kernel always, default it up to 4096 nodes (A/B, bit-identical)
+  static bool use_block(int64_t N) {
+    static const int mode = [] {
+      const char* v = std::getenv("TM_ZBL_BLOCK");
+      return v && *v ? std::atoi(v) : -1;
+    }();
+    return mode == 1 || (mode < 0 && N <= 4096);
+  }
+  // the stored dV/dr: a whole untiled graph whose buffer zbl_dv_prepare sized
+  static double* dv_buf(CudaEngineImpl& E) {
+    const bool full = E.gv.n0 == 0 && E.gv.N == E.g.N;
+    return full && E.g.E > 0 && int64_t(E.zbl_dv.n) >= E.g.E ? E.zbl_dv.p : nullptr;
+  }
+  void forward(CudaEngineImpl& E) override {
+    if (E.alch) {  // alchemical edge weights
+      if (E.gv.N > 0)
+        k_zbl_alch<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p,
+                                                                    E.gv.species_all.p, E.gv.species.p, E.gv.r.p,
+                                                                    E.alch_we.p, nullptr, E.val(out).data.p, nullptr,
+                                                                    nullptr);
+      return;
+    }
+    if (E.gv.N > 0 && use_block(E.gv.N)) {
+      k_zbl_blk<<<unsigned(E.gv.N), ZB, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+                                                       E.gv.species.p, E.gv.r.p, nullptr, E.val(out).data.p, nullptr,
+                                                       dv_buf(E));
+      return;
+    }
+    k_zbl<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p,
+                                                     E.gv.species_all.p, E.gv.species.p, E.gv.r.p, nullptr,
+                                                     E.val(out).data.p, nullptr);
+  }
+  void backward(CudaEngineImpl& E) override {
+    if (E.alch) {
+      if (E.gv.N > 0)
+        k_zbl_alch<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p,
+                                                                    E.gv.species_all.p, E.gv.species.p, E.gv.r.p,
+                                                                    E.alch_we.p, E.val(out).grad.p, nullptr,
+                                                                    E.val(E.r_id).grad.p, E.alch_ge.p);
+      return;
+    }
+    if (E.gv.N > 0 && use_block(E.gv.N)) {
+      k_zbl_blk<<<unsigned(E.gv.N), ZB, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p, E.gv.species_all.p,
+                                                       E.gv.species.p, E.gv.r.p, E.val(out).grad.p, nullptr,
+                                                       E.val(E.r_id).grad.p, dv_buf(E));
+      return;
+    }
+    k_zbl<<<nblocks(E.gv.N * 32, 128), 128, 0, E.stream>>>(E.gv.N, z, E.gv.row_ptr.p, E.gv.sender.p,
+                                                     E.gv.species_all.p, E.gv.species.p, E.gv.r.p,
+                                                     E.val(out).grad.p, nullptr, E.val(E.r_id).grad.p);
+  }
+};
+
+struct CEdgeMlp : COp {
+  RadialOp host;  // basis parameters
+  BasisDev B{};
+  DBuf<fp> bw, radii;
+  std::vector<DBuf<fp>> W;
+  std::vector<int64_t> width;
+  std::vector<int> act;
+  std::vector<fp> cst;
+  int64_t nb, K;
+  fp r_max;
+  DBuf<fp> F, dF, cut, dcut, G, Gp, gF;
+  std::vector<DBuf<fp>> Z, Hs;
+  size_t workspace_bytes() const override {
+    size_t n = F.n + dF.n + cut.n + dcut.n + G.n + Gp.n + gF.n + Hb.n;
+    for (const auto& b : Z) n += b.n;
+    for (const auto& b : Hs) n += b.n;
+    return n * sizeof(fp);
+  }
+  explicit CEdgeMlp(const Params& p) : host(p) {
+    nb = host.n_basis;
+    K = p.i("n_out");
+    r_max = p.f("r_max");
+    const auto& a = p.ints("mlp_acts");
+    const auto& c = p.reals("mlp_csts");
+    for (size_t j = 0; j < a.size(); ++j) {
+      const std::string key = j == 0 ? "w_r" : "w" + std::to_string(j);
+      DBuf<fp> w;
+      w.upload(p.reals(key));
+      W.push_back(std::move(w));
+      width.push_back(p.shape.at(key)[1]);
+      act.push_back(int(a[j]));
+      cst.push_back(c[j]);
+    }
+    Z.resize(W.size());
+    Hs.resize(W.size());
+    if (!host.bw.empty()) bw.upload(host.bw);
+    if (!host.radii.empty()) radii.upload(host.radii);
+    B.basis = host.basis; B.n_basis = int(nb); B.cut_p = host.cut_p; B.transform = host.transform;
+    B.apply_cutoff = host.apply_cutoff; B.prefactor = host.prefactor; B.gcoeff = host.gcoeff;
+    B.cut_rmax = host.cut_rmax; B.tq = host.tq; B.tp = host.tp; B.ta = host.ta;
+    B.talpha = host.talpha; B.bw = bw.p; B.radii = radii.p;
+  }
+  void declare(CudaEngineImpl& E) override {
+    E.val(out).kind = Kind::Edge;
+    E.val(out).cols = K;
+  }
+  // lean path (att): last layer linear and at least one hidden layer; TM_ATT_MLP=0 keeps the old path (A/B)
+  DBuf<fp> Hb;  // the current hidden activation (masked for the last hidden layer)
+  bool lean() const {
+    static const bool on = env_on("TM_ATT_MLP");
+    return on && W.size() >= 2 && act.back() < 0;
+  }
+  void forward_lean(CudaEngineImpl& E) {
+    const int64_t Ne = E.gv.E;
+    const size_t L = W.size();
+    F.ensure(Ne * nb); dF.ensure(Ne * nb); cut.ensure(Ne); dcut.ensure(Ne);
+    k_mlp_feats<<<nblocks(Ne, 128), 128, 0, E.stream>>>(Ne, B, E.gv.sender.p, E.gv.receiver.p,
+                                                        E.gv.species.p, E.gv.r.p, F.p, dF.p, cut.p, dcut.p);
+    int64_t maxh = 0;
+    for (size_t j = 0; j + 1 < L; ++j) maxh = std::max(maxh, width[j]);
+    Hb.ensure(Ne * maxh);
+    for (size_t j = 0; j + 1 < L; ++j) {
+      const int64_t w = width[j];
+      Z[j].ensure(Ne * w);
+      if (j == 0) E.gemm(false, false, Ne, w, nb, 1.0, F.p, nb, W[0].p, w, 0.0, Z[0].p, w);
+      else E.gemm(false, false, Ne, w, width[j - 1], 1.0, Hb.p, width[j - 1], W[j].p, w, 0.0, Z[j].p, w);
+      k_mlp_act_fused<<<nblocks(Ne * w, 256), 256, 0, E.stream>>>(
+          Ne, w, E.gv.sender.p, E.gv.receiver.p, j == 0 ? E.val(in[1]).data.p : nullptr,
+          j == 0 ? E.val(in[2]).data.p : nullptr, act[j], cst[j], j + 2 == L ? 1 : 0, r_max, B.apply_cutoff,
+          E.gv.r.p, cut.p, Z[j].p, Hb.p);
+    }
+    E.gemm(false, false, Ne, K, width[L - 2], 1.0, Hb.p, width[L - 2], W[L - 1].p, K, 0.0, E.val(out).data.p, K);
+  }
+  void backward_lean(CudaEngineImpl& E) {
+    const int64_t Ne = E.gv.E;
+    const size_t L = W.size();
+    fp* gr = E.val(E.r_id).grad.p;
+    int64_t maxh = 0;
+    for (size_t j = 0; j + 1 < L; ++j) maxh = std::max(maxh, width[j]);
+    // dE/dz lives in Hb (the forward activations are not read again) and Gp: no third [E, max hidden] buffer
+    Hb.ensure(Ne * maxh);
+    Gp.ensure(Ne * maxh);
+    fp* g = Hb.p;
+    fp* gp = Gp.p;
+    const int64_t wl = width[L - 2];
+    // P = GR W_out^T into Gp, then G = mask * P * act'
+    E.gemm(false, true, Ne, wl, K, 1.0, E.val(out).grad.p, K, W[L - 1].p, K, 0.0, Gp.p, wl);
+    k_mlp_gact_last<<<nblocks(Ne * 32, 256), 256, 0, E.stream>>>(Ne, int(wl), act[L - 2], cst[L - 2], r_max,
+                                                                B.apply_cutoff, E.gv.r.p, cut.p, dcut.p, Gp.p,
+                                                                Z[L - 2].p, g, gr);
+    for (size_t j = L - 2; j > 0; --j) {
+      E.gemm(false, true, Ne, width[j - 1], width[j], 1.0, g, width[j], W[j].p, width[j], 0.0, gp, width[j - 1]);
+      std::swap(g, gp);
+      if (act[j - 1] >= 0)
+        k_mlp_dact<<<nblocks(Ne * width[j - 1], 256), 256, 0, E.stream>>>(Ne * width[j - 1], act[j - 1],
+                                                                          cst[j - 1], Z[j - 1].p, g);
+    }
+    backward_tail(E, g);
+  }
+  // From dE/dz1: the basis derivative and deterministic endpoint gradient gathers.
+  void backward_tail(CudaEngineImpl& E, const fp* g) {
+    const int64_t Ne = E.gv.E, N = E.gv.N;
+    fp* gr = E.val(E.r_id).grad.p;
+    gF.ensure(Ne * nb);
+    E.gemm(false, true, Ne, nb, width[0], 1.0, g, width[0], W[0].p, width[0], 0.0, gF.p, nb);
+    k_mlp_gr<<<nblocks(Ne, 128), 128, 0, E.stream>>>(Ne, int(nb), gF.p, dF.p, gr);
+    DValue& Av = E.val(in[1]);
+    DValue& Bv = E.val(in[2]);
+    if (N && (Av.needs_grad || Bv.needs_grad))
+      k_mlp_gnodes<<<nblocks(N * width[0], 256), 256, 0, E.stream>>>(
+          N, width[0], E.gv.send_ptr.p, E.gv.send_edges32.p, E.gv.send_base, E.gv.row_ptr.p, g,
+          Av.needs_grad ? Av.grad.p : nullptr, Bv.needs_grad ? Bv.grad.p : nullptr);
+  }
+  void forward(CudaEngineImpl& E) override {
+    const int64_t Ne = E.gv.E;
+    if (Ne == 0) return;
+    if (lean()) return forward_lean(E);
+    F.ensure(Ne * nb); dF.ensure(Ne * nb); cut.ensure(Ne); dcut.ensure(Ne);
+    k_mlp_feats<<<nblocks(Ne, 128), 128, 0, E.stream>>>(Ne, B, E.gv.sender.p, E.gv.receiver.p,
+                                                        E.gv.species.p, E.gv.r.p, F.p, dF.p, cut.p, dcut.p);
+    const size_t L = W.size();
+    Z[0].ensure(Ne * width[0]);
+    E.gemm(false, false, Ne, width[0], nb, 1.0, F.p, nb, W[0].p, width[0], 0.0, Z[0].p, width[0]);
+    k_mlp_addnodes<<<nblocks(Ne * width[0], 256), 256, 0, E.stream>>>(
+        Ne, width[0], E.gv.sender.p, E.gv.receiver.p, E.val(in[1]).data.p, E.val(in[2]).data.p, Z[0].p);
+    for (size_t j = 0; j < L; ++j) {
+      const int64_t n = Ne * width[j];
+      Hs[j].ensure(n);
+      if (act[j] >= 0)
+        launch_act(n, act[j], cst[j], Z[j].p, Hs[j].p, E.stream);
+      else
+        CK(cudaMemcpyAsync(Hs[j].p, Z[j].p, n * sizeof(fp), cudaMemcpyDeviceToDevice, E.stream));
+      if (j + 1 < L) {
+        Z[j + 1].ensure(Ne * width[j + 1]);
+        E.gemm(false, false, Ne, width[j + 1], width[j], 1.0, Hs[j].p, width[j], W[j + 1].p,
+               width[j + 1], 0.0, Z[j + 1].p, width[j + 1]);
+      }
+    }
+    k_mlp_out<<<nblocks(Ne * K, 256), 256, 0, E.stream>>>(Ne, K, r_max, B.apply_cutoff, E.gv.r.p,
+                                                          cut.p, Hs[L - 1].p, E.val(out).data.p);
+  }
+  void backward(CudaEngineImpl& E) override {
+    const int64_t Ne = E.gv.E;
+    if (Ne == 0) return;
+    if (lean()) return backward_lean(E);
+    const size_t L = W.size();
+    fp* gr = E.val(E.r_id).grad.p;
+    int64_t maxw = 0;
+    for (auto w : width) maxw = std::max(maxw, w);
+    G.ensure(Ne * maxw);
+    Gp.ensure(Ne * maxw);
+    k_mlp_gout<<<nblocks(Ne, 128), 128, 0, E.stream>>>(Ne, K, r_max, B.apply_cutoff, E.gv.r.p, cut.p,
+                                                       dcut.p, E.val(out).grad.p, Hs[L - 1].p, G.p, gr);
+    for (size_t j = L; j-- > 0;) {
+      if (act[j] >= 0)
+        k_mlp_dact<<<nblocks(Ne * width[j], 256), 256, 0, E.stream>>>(Ne * width[j], act[j], cst[j],
+                                                                      Z[j].p, G.p);
+      if (j == 0) break;
+      E.gemm(false, true, Ne, width[j - 1], width[j], 1.0, G.p, width[j], W[j].p, width[j], 0.0,
+             Gp.p, width[j - 1]);
+      std::swap(G, Gp);
+    }
+    backward_tail(E, G.p);
+  }
+};
+
+}  // namespace
+
+bool radial_exact(const COp& op) {
+  const auto* p = dynamic_cast<const CRadial*>(&op);
+  return p && p->R.exact;
+}
+int64_t rex_need(const CudaEngineImpl& E, int64_t Ne) {
+  int64_t per_edge = 0, scratch = 0;
+  for (const auto& op : E.ops)
+    if (const auto* p = dynamic_cast<const CRadial*>(op.get()); p && p->R.exact) {
+      const int64_t mw = CRadial::scratch_width(p->R.host);
+      per_edge += 2 * p->R.host.n_out;
+      const int64_t ch = std::min(Ne, CRadial::chunk_edges(mw));
+      scratch = std::max(scratch, 4 * ch * mw + (CRadial::direct_on() ? 2 * ch * p->R.host.n_basis : 0));
+    }
+  return (Ne * per_edge + scratch) * int64_t(sizeof(fp));
+}
+int64_t rex_held(const CudaEngineImpl& E) {
+  int64_t b = int64_t(E.rex_scratch.n);
+  for (const auto& op : E.ops)
+    if (const auto* p = dynamic_cast<const CRadial*>(op.get()))
+      b += int64_t(p->R.Wm.n + p->R.dWm.n + p->R.Vm.n + p->R.dVm.n);
+  return b * int64_t(sizeof(fp));
+}
+
+bool rex_view_on() {
+  static const bool on = env_on("TM_REX_VIEW");
+  return on;
+}
+// Per provider, budget the widest consumer over its largest view; untiled consumers retain graph-sized weights.
+int64_t rex_view_need(const CudaEngineImpl& E, int64_t Ne, int64_t edges) {
+  if (!rex_view_on() || E.tsegs.empty()) return rex_need(E, Ne);
+  int64_t weights = 0, scratch = 0;
+  for (const auto& op : E.ops)
+    if (const auto* p = dynamic_cast<const CRadial*>(op.get()); p && p->R.exact) {
+      const int64_t mw = CRadial::scratch_width(p->R.host);
+      const int64_t view_edges = p->R.view_full ? Ne : edges;
+      weights += 2 * view_edges * (p->R.span ? p->R.span : p->R.host.n_out);
+      const int64_t ch = std::min(view_edges, CRadial::chunk_edges(mw));
+      scratch = std::max(scratch, 4 * ch * mw + (CRadial::direct_on() ? 2 * ch * p->R.host.n_basis : 0));
+    }
+  return (weights + scratch) * int64_t(sizeof(fp));
+}
+WSrc rex_view(CudaEngineImpl& E, CudaRadial& R, int64_t c0, int64_t c1) {
+  return static_cast<CRadial*>(R.owner)->view(E, c0, c1);
+}
+void rex_register(CudaRadial& R, int64_t c0, int64_t c1) {
+  size_t g0, g1;
+  int64_t lo, hi;
+  static_cast<const CRadial*>(R.owner)->groups_of(c0, c1, g0, g1, lo, hi);
+  R.span = std::max(R.span, hi - lo);
+}
+
+// TM_ZBL_DV: ZBL's per-edge dV/dr buffer for untiled graphs on the block kernel's sizes (before the arena,
+// outside capture; a new address makes the captured graph stale)
+void zbl_dv_prepare(CudaEngineImpl& E, int64_t N, int64_t Ne, bool tiled) {
+  static const bool on = env_on("TM_ZBL_DV");
+  bool has = false;
+  for (auto& op : E.ops) has = has || dynamic_cast<CZbl*>(op.get()) != nullptr;
+  if (!on || !has || tiled || Ne <= 0 || !CZbl::use_block(N)) {
+    if (E.zbl_dv.p) {
+      E.zbl_dv = DBuf<double>();
+      E.stale_graph();
+    }
+    return;
+  }
+  if (int64_t(E.zbl_dv.n) >= Ne) return;
+  E.zbl_dv = DBuf<double>();
+  E.zbl_dv.ensure(size_t(Ne));
+  E.stale_graph();
+}
+
+std::unique_ptr<COp> make_cuda_radial_op(const std::string& kind, const Params& p) {
+  if (kind == "radial") return std::make_unique<CRadial>(p);
+  if (kind == "edge_sum") return std::make_unique<CEdgeSum>(p);
+  if (kind == "node_div") return std::make_unique<CNodeDiv>(p);
+  if (kind == "zbl") return std::make_unique<CZbl>(p);
+  if (kind == "edge_mlp") return std::make_unique<CEdgeMlp>(p);
+  return nullptr;
+}
+
+}  // namespace TM_NS
+}  // namespace turbomace

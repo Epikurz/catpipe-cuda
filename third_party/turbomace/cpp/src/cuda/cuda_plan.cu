@@ -1,0 +1,1437 @@
+// CUDA engine, planning: the lifetime-planned node arena with checkpointing and receiver tiling (plan,
+// reorder_ops) and the tile size, keep, lazy-list and geometry choices (see cuda_engine_impl.cuh).
+
+#include "cuda_engine_impl.cuh"
+
+namespace turbomace {
+using namespace TM_NS;
+
+// Ops a tiled layer can run row by row (besides its leading conv)
+static const std::set<std::string>& row_local_ops() {
+  static const std::set<std::string> s = {"linear", "elem_linear", "add", "act", "gate", "nl_gate", "node_div",
+                                          "symcon", "edge_sum", "zbl", "energy"};
+  return s;
+}
+
+// the long-range (polar) ops: global sums over a system's atoms, never inside a tile
+static const std::set<std::string>& long_range_ops() {
+  static const std::set<std::string> s = {"fukui", "lr_feat", "lr_energy", "node_mlp", "dot_uvu", "scale_uvu",
+                                          "field_tp", "lr_les"};
+  return s;
+}
+
+// The schedule is a list of events: geometry, forward of every op, the start of the backward pass (the
+// energy gradient is seeded), then for each op in reverse an optional replay block (checkpointing)
+// followed by its backward. Times are positions in that list. Intervals are inclusive, so an op's inputs
+// and outputs never share memory and a buffer read and a buffer written in the same step differ.
+//
+// Checkpointing: ops are split into segments at each conv (one per interaction layer). For every segment
+// except the first (before any conv) and the last, the values the segment's own backward reads, and the
+// ops of the segment that produce them, are recomputed just before the segment's backward instead of
+// being kept from the forward pass. A replayed value has a forward buffer and a replay buffer; reads
+// after the replay use the latter. Which segments are chosen only affects memory: replayed ops are pure
+// functions of values that are kept alive for them, so results are unchanged.
+int64_t CudaEngineImpl::plan(int64_t N, bool grads, int64_t tr, bool dry) {
+  tr = tr > 0 && tr < N ? tr : 0;
+  if (!dry && plan_key[0] == N && plan_key[1] == int64_t(checkpoint) && plan_key[2] == int64_t(grads) &&
+      plan_key[3] == tr && plan_key[4] == int64_t(tile_keep) && plan_key[5] == version &&
+      plan_key[6] == int64_t(h_offload) && plan_key[7] == int64_t(hk_plan))
+    return arena_used;
+  static const bool enabled = [] {  // TM_PLAN=0: every value in its own buffer (A/B and debugging)
+    return env_on("TM_PLAN");
+  }();
+  reorder_ops(tr > 0 && enabled);
+  const int n_ops = int(ops.size()), n_val = int(values.size());
+  auto planned = [&](int k) {
+    const DValue& v = values[size_t(k)];
+    return enabled && v.kind != Kind::Edge && !v.provider && v.width() > 0;
+  };
+  std::vector<int> producer(static_cast<size_t>(n_val), -1);
+  for (int i = 0; i < n_ops; ++i)
+    if (ops[size_t(i)]->out >= 0) producer[size_t(ops[size_t(i)]->out)] = i;
+  std::vector<char> runs(static_cast<size_t>(n_ops), 0);
+  std::vector<std::vector<int>> reads(static_cast<size_t>(n_ops));
+  for (int i = 0; i < n_ops; ++i) {
+    for (int k : ops[size_t(i)]->in) runs[size_t(i)] = runs[size_t(i)] || values[size_t(k)].needs_grad;
+    runs[size_t(i)] = runs[size_t(i)] && grads;
+    if (runs[size_t(i)]) ops[size_t(i)]->bwd_reads(reads[size_t(i)]);
+  }
+
+  // segments: a new one starts at every conv (one per interaction layer)
+  std::vector<int> seg(static_cast<size_t>(n_ops), 0);
+  for (int i = 0, s = 0; i < n_ops; ++i) {
+    if (ops[size_t(i)]->tag == "conv") ++s;
+    seg[size_t(i)] = s;
+  }
+  const int last_seg = n_ops ? seg[size_t(n_ops - 1)] : 0;
+
+  // tiled segments: a conv followed only by row-local ops, the conv input not read row by row
+  tsegs.clear();
+  tseg_first.assign(size_t(n_ops), -1);
+  tseg_last.assign(size_t(n_ops), -1);
+  std::vector<int> tseg_of(static_cast<size_t>(n_ops), -1);
+  std::vector<char> conv_input(static_cast<size_t>(n_val), 0);
+  for (int i = 0; i < n_ops; ++i)
+    if (ops[size_t(i)]->tag == "conv") conv_input[size_t(ops[size_t(i)]->in[0])] = 1;
+  if (tr && enabled)
+    for (int k = 1; k <= last_seg; ++k) {
+      int a = -1, b = -1;
+      for (int i = 0; i < n_ops; ++i)
+        if (seg[size_t(i)] == k) {
+          if (a < 0) a = i;
+          b = i;
+        }
+      bool ok = a >= 0 && ops[size_t(a)]->tag == "conv";
+      // a polar model: the layer's conv and the row-local ops before its first long-range op are tiled; the
+      // long-range stage and what follows it run whole after the tiles (other models: the segment as a whole)
+      if (ok && lr)
+        for (int i = a + 1; i <= b; ++i)
+          if (long_range_ops().count(ops[size_t(i)]->tag)) {
+            b = i - 1;
+            break;
+          }
+      for (int i = a + 1; ok && i <= b; ++i) {
+        ok = row_local_ops().count(ops[size_t(i)]->tag) > 0;
+        for (int v : ops[size_t(i)]->in) ok = ok && !conv_input[size_t(v)];
+      }
+      if (!ok) continue;
+      TSeg ts;
+      ts.first = a;
+      ts.last = b;
+      ts.d_off.assign(size_t(n_val), -1);
+      ts.g_off.assign(size_t(n_val), -1);
+      std::set<int> touched;
+      for (int i = a; i <= b; ++i) {
+        if (ops[size_t(i)]->out >= 0) touched.insert(ops[size_t(i)]->out);
+        if (i > a)
+          for (int v : ops[size_t(i)]->in) touched.insert(v);
+      }
+      for (int v : touched) {
+        if (!planned(v) || producer[size_t(v)] < 0) continue;
+        const int p = producer[size_t(v)];
+        bool local = p >= a && p <= b && !conv_input[size_t(v)] &&
+                     std::find(out_values.begin(), out_values.end(), v) == out_values.end();
+        for (int i = 0; i < n_ops && local; ++i)
+          for (int u : ops[size_t(i)]->in) local = local && (u != v || (i >= a && i <= b));
+        (local ? ts.local : ts.proxied).push_back(v);
+      }
+      tseg_first[size_t(a)] = tseg_last[size_t(b)] = int(tsegs.size());
+      for (int i = a; i <= b; ++i) tseg_of[size_t(i)] = int(tsegs.size());
+      tsegs.push_back(std::move(ts));
+    }
+  // A partially tiled program (for example, attention with edge_mlp between convolutions) can still
+  // request a full-graph radial view. Record that per provider before estimating this candidate plan.
+  for (DValue& v : values)
+    if (auto* r = static_cast<CudaRadial*>(v.provider)) r->view_full = false;
+  for (int i = 0; i < n_ops; ++i)
+    if (tseg_of[size_t(i)] < 0)
+      for (int v : ops[size_t(i)]->in)
+        if (auto* r = static_cast<CudaRadial*>(values[size_t(v)].provider)) r->view_full = true;
+  auto is_local = [&](int i, int v) {  // value v is tile-local in the tiled segment of op i
+    const int t = tseg_of[size_t(i)];
+    if (t < 0) return false;
+    const auto& L = tsegs[size_t(t)].local;
+    return std::find(L.begin(), L.end(), v) != L.end();
+  };
+  std::vector<char> local_any(static_cast<size_t>(n_val), 0);
+  for (const TSeg& ts : tsegs)
+    for (int v : ts.local) local_any[size_t(v)] = 1;
+  int64_t hk_total = 0;  // host keep: widths of the host-kept values summed over the layers
+
+  for (TSeg& ts : tsegs) {  // per tile: replayed (or kept) values, rows copied in and out
+    std::vector<char> rep(static_cast<size_t>(n_ops), 0);
+    std::vector<int> stack;
+    ts.keep.clear();
+    for (int i = ts.first; i <= ts.last; ++i)
+      if (runs[size_t(i)])
+        for (int v : reads[size_t(i)])
+          if (is_local(i, v)) {
+            // replaying: narrow values (a readout's hidden layer, edge sums) are kept anyway, so their producer
+            // chains are not replayed and do not hold graph-sized inputs (a skip connection) alive
+            const bool keep_all = (tile_keep >> (&ts - tsegs.data())) & 1u;
+            if (!keep_all && values[size_t(v)].width() > narrow_keep) stack.push_back(producer[size_t(v)]);
+            else if (std::find(ts.keep.begin(), ts.keep.end(), v) == ts.keep.end()) ts.keep.push_back(v);
+          }
+    ts.hkeep.clear();
+    ts.hk_skip.clear();
+    ts.hk_off.clear();
+    ts.hk_w = 0;
+    ts.hk_cost = 0.0;
+    const std::vector<int> stack0 = stack;
+    auto close = [&](std::vector<char>& mark, std::vector<int> st, const std::vector<int>& stop) {
+      while (!st.empty()) {
+        const int j = st.back();
+        st.pop_back();
+        if (mark[size_t(j)]) continue;
+        mark[size_t(j)] = 1;
+        for (int v : ops[size_t(j)]->in)
+          if (is_local(j, v) && std::find(stop.begin(), stop.end(), v) == stop.end()) st.push_back(producer[size_t(v)]);
+      }
+    };
+    close(rep, stack, {});
+    // host keep (W2): a replaying layer whose replay includes its conv keeps the outputs of the replayed ops that
+    // read the conv output (the linear after it) in host memory; tiles with a copy then skip the conv chain
+    if (hk_plan && grads && rep[size_t(ts.first)] && ops[size_t(ts.first)]->out >= 0) {
+      const int co = ops[size_t(ts.first)]->out;
+      for (int i = ts.first + 1; i <= ts.last; ++i) {
+        const COp& op = *ops[size_t(i)];
+        if (!rep[size_t(i)] || op.out < 0 || !is_local(i, op.out)) continue;
+        if (std::find(op.in.begin(), op.in.end(), co) == op.in.end()) continue;
+        if (values[size_t(op.out)].width() > values[size_t(co)].width()) continue;
+        ts.hkeep.push_back(op.out);
+      }
+      if (!ts.hkeep.empty()) {
+        std::vector<char> rep2(static_cast<size_t>(n_ops), 0);
+        std::vector<int> st2;
+        for (int j : stack0)  // a host-kept value read by a backward needs no producer
+          if (std::find(ts.hkeep.begin(), ts.hkeep.end(), ops[size_t(j)]->out) == ts.hkeep.end()) st2.push_back(j);
+        close(rep2, st2, ts.hkeep);
+        for (int i = ts.first; i <= ts.last; ++i)
+          if (rep[size_t(i)] && !rep2[size_t(i)]) ts.hk_skip.push_back(i);
+        if (ts.hk_skip.empty()) {
+          ts.hkeep.clear();
+        } else {
+          // replay saved per kept byte, to rank the layers when the budget holds only some (hk_select): the widths of
+          // the skipped ops (a layer whose conv is wider and whose linear reads more costs more to replay)
+          for (int j : ts.hk_skip) {
+            const COp& sk = *ops[size_t(j)];
+            ts.hk_cost += double(sk.out >= 0 ? values[size_t(sk.out)].width() : 0) +
+                          double(sk.in.empty() ? 0 : values[size_t(sk.in[0])].width());
+          }
+          for (int v : ts.hkeep) {
+            ts.keep.push_back(v);
+            ts.hk_off.push_back(ts.hk_w);  // (width prefix within the layer: a copied row holds every value of it)
+            ts.hk_w += values[size_t(v)].width();
+            hk_total += values[size_t(v)].width();
+          }
+        }
+      }
+    }
+    std::set<int> bg, gp;
+    for (int i = ts.first; i <= ts.last; ++i) {
+      const COp& op = *ops[size_t(i)];
+      if (rep[size_t(i)]) {
+        ts.replay.push_back(i);
+        for (int v : op.in)
+          if (i != ts.first || v != op.in[0]) bg.insert(v);
+      }
+      if (runs[size_t(i)]) {
+        for (int v : reads[size_t(i)])
+          if (i != ts.first || v != op.in[0]) bg.insert(v);
+        if (op.out >= 0) gp.insert(op.out);
+        for (int v : op.in)
+          if (values[size_t(v)].needs_grad && (i != ts.first || v != op.in[0])) gp.insert(v);
+      }
+    }
+    for (int v : ts.proxied) {
+      const int p = producer[size_t(v)];
+      if (p >= ts.first && p <= ts.last) ts.fwd_scatter.push_back(v);
+      else ts.fwd_gather.push_back(v);
+      if (bg.count(v)) ts.bwd_gather.push_back(v);
+      if (gp.count(v)) ts.gprox.push_back(v);
+    }
+    if (std::find(ts.local.begin(), ts.local.end(), E_id) != ts.local.end()) ts.seed_energy = grads;
+    if (env_flag("TM_DEBUG") && !dry) {
+      fprintf(stderr, "tile seg %d-%d:", ts.first, ts.last);
+      for (int v : ts.local)
+        fprintf(stderr, " %s%d(%s,%lld)", std::find(ts.keep.begin(), ts.keep.end(), v) != ts.keep.end() ? "*" : "", v,
+                ops[size_t(producer[size_t(v)])]->tag.c_str(), (long long)values[size_t(v)].width());
+      fprintf(stderr, " | replay");
+      for (int j : ts.replay) fprintf(stderr, " %s", ops[size_t(j)]->tag.c_str());
+      if (!ts.hkeep.empty()) {
+        fprintf(stderr, " | host keep");
+        for (int v : ts.hkeep) fprintf(stderr, " %d", v);
+        fprintf(stderr, " skipping");
+        for (int j : ts.hk_skip) fprintf(stderr, " %s", ops[size_t(j)]->tag.c_str());
+      }
+      fprintf(stderr, "\n");
+    }
+  }
+  if (dry) {
+    hk_need_dry = N * hk_total;  // every tile copied
+  } else {
+    hk_rows = tr;
+    hk_select();  // the copied tiles and hk_need
+  }
+
+  // checkpoint replay for the middle segments that are not tiled
+  replay_before.assign(size_t(n_ops), {});
+  std::vector<char> replayed(static_cast<size_t>(n_ops), 0);
+  if (checkpoint && grads && enabled)
+    for (int k = 1; k < last_seg; ++k) {
+      int top = -1;
+      bool tiled = false;
+      std::vector<int> stack;
+      for (int i = 0; i < n_ops; ++i)
+        if (seg[size_t(i)] == k) {
+          top = i;
+          tiled = tiled || tseg_of[size_t(i)] >= 0;
+          for (int v : reads[size_t(i)])
+            if (planned(v) && producer[size_t(v)] >= 0 && seg[size_t(producer[size_t(v)])] == k)
+              stack.push_back(producer[size_t(v)]);
+        }
+      if (tiled) continue;
+      while (!stack.empty()) {  // producers inside the segment of everything a replayed op reads
+        const int j = stack.back();
+        stack.pop_back();
+        if (replayed[size_t(j)]) continue;
+        replayed[size_t(j)] = 1;
+        for (int v : ops[size_t(j)]->in)
+          if (producer[size_t(v)] >= 0 && seg[size_t(producer[size_t(v)])] == k) stack.push_back(producer[size_t(v)]);
+      }
+      for (int j = 0; j < n_ops; ++j)
+        if (replayed[size_t(j)] && seg[size_t(j)] == k) replay_before[size_t(top)].push_back(j);
+    }
+
+  // Host offload (cuda_offload.cu): a tiled layer's conv input whose data nothing but that conv reads after the
+  // forward pass (no other op's backward, no checkpoint replay, no other layer's tile replay) can go to pinned
+  // host memory after its last forward reader instead of staying on the device (or being recomputed, below)
+  const bool h_on = h_offload && grads && enabled && tr;  // (with a halo too: the copy waits for the ghost rows)
+  auto h_candidate = [&](size_t ti) {
+    const TSeg& ts = tsegs[ti];
+    const int v = ops[size_t(ts.first)]->in[0];
+    const int p = producer[size_t(v)];
+    if (!h_on || !planned(v) || p < 0 || local_any[size_t(v)] || replayed[size_t(p)] || !runs[size_t(ts.first)])
+      return -1;
+    for (int i = 0; i < n_ops; ++i) {
+      const auto& rd = reads[size_t(i)];
+      const auto& in = ops[size_t(i)]->in;
+      if (runs[size_t(i)] && i != ts.first && std::find(rd.begin(), rd.end(), v) != rd.end()) return -1;
+      if (replayed[size_t(i)] && std::find(in.begin(), in.end(), v) != in.end()) return -1;
+    }
+    for (const TSeg& o : tsegs)
+      for (int j : o.replay)
+        for (int u : ops[size_t(j)]->in)
+          if (u == v && j != ts.first) return -1;
+    return v;
+  };
+
+  // A replaying tiled layer's graph-sized inputs that the ops before the first conv make from graph inputs
+  // alone (the species embedding and its projection) are recomputed just before the layer's backward instead
+  // of being held through the later layers. Pure, cheap ops; same values. With the host offload the conv
+  // input is offloaded instead, so neither it nor the embedding it is made from is graph-sized in the backward.
+  if (grads && enabled && recompute_inputs)
+    for (size_t ti = 0; ti < tsegs.size(); ++ti) {
+      const TSeg& ts = tsegs[ti];
+      if ((tile_keep >> ti) & 1u) continue;
+      std::set<int> want(ts.bwd_gather.begin(), ts.bwd_gather.end());
+      if (const int in0 = ops[size_t(ts.first)]->in[0]; h_candidate(ti) != in0) want.insert(in0);
+      std::set<int> chain;
+      for (int v : want) {
+        const int p = producer[size_t(v)];
+        if (p < 0 || seg[size_t(p)] != 0 || !planned(v)) continue;
+        std::set<int> c;
+        std::vector<int> st{p};
+        bool ok = true;
+        while (!st.empty() && ok) {
+          const int j = st.back();
+          st.pop_back();
+          if (!c.insert(j).second) continue;
+          for (int u : ops[size_t(j)]->in) {
+            const int q = producer[size_t(u)];
+            if (q < 0) continue;  // a graph input
+            if (seg[size_t(q)] != 0 || !planned(u)) ok = false;
+            else st.push_back(q);
+          }
+        }
+        if (ok) chain.insert(c.begin(), c.end());
+      }
+      for (int j : chain)
+        if (!replayed[size_t(j)]) {
+          replayed[size_t(j)] = 1;
+          replay_before[size_t(ts.last)].push_back(j);  // program order (std::set)
+        }
+    }
+
+  // event times
+  std::vector<int> t_fwd(static_cast<size_t>(n_ops)), t_bwd(static_cast<size_t>(n_ops), -1),
+      t_rep(static_cast<size_t>(n_ops), -1);
+  int t = 1;  // 0: geometry
+  for (int i = 0; i < n_ops; ++i) t_fwd[size_t(i)] = t++;
+  const int T0 = t++;
+  for (int i = n_ops - 1; i >= 0; --i) {
+    for (int j : replay_before[size_t(i)]) t_rep[size_t(j)] = t++;
+    if (runs[size_t(i)]) t_bwd[size_t(i)] = t++;
+  }
+  // a tiled segment runs all its ops for every tile: its forward and backward are one span each
+  std::vector<int> f_lo(static_cast<size_t>(n_ops)), f_hi(static_cast<size_t>(n_ops)), b_lo(static_cast<size_t>(n_ops)),
+      b_hi(static_cast<size_t>(n_ops));
+  for (int i = 0; i < n_ops; ++i) {
+    f_lo[size_t(i)] = f_hi[size_t(i)] = t_fwd[size_t(i)];
+    b_lo[size_t(i)] = b_hi[size_t(i)] = t_bwd[size_t(i)];
+  }
+  for (TSeg& ts : tsegs) {
+    int blo = INT32_MAX, bhi = -1;
+    for (int i = ts.first; i <= ts.last; ++i)
+      if (t_bwd[size_t(i)] >= 0) {
+        blo = std::min(blo, t_bwd[size_t(i)]);
+        bhi = std::max(bhi, t_bwd[size_t(i)]);
+      }
+    for (int i = ts.first; i <= ts.last; ++i) {
+      f_lo[size_t(i)] = t_fwd[size_t(ts.first)];
+      f_hi[size_t(i)] = t_fwd[size_t(ts.last)];
+      b_lo[size_t(i)] = bhi >= 0 ? blo : -1;
+      b_hi[size_t(i)] = bhi;
+    }
+  }
+
+  // The offloaded inputs (h_candidate, now also not recomputed): their device buffer ends after their last forward
+  // reader; the layer's backward reads the tile's sender rows from a device cache that lives only during that block.
+  h_list.clear();
+  h_seg.assign(tsegs.size(), -1);
+  h_host_need = h_aux_need = h_cap = 0;
+  std::vector<int> h_conv(static_cast<size_t>(n_ops), -1);  // conv op -> its offloaded input
+  if (h_on)
+    for (size_t ti = 0; ti < tsegs.size(); ++ti) {
+      const TSeg& ts = tsegs[ti];
+      const int v = h_candidate(ti);
+      if (v < 0 || b_lo[size_t(ts.first)] < 0) continue;
+      const int p = producer[size_t(v)];
+      int after = -1;
+      for (int i = 0; i < n_ops; ++i) {
+        const auto& in = ops[size_t(i)]->in;
+        if (std::find(in.begin(), in.end(), v) != in.end())
+          after = std::max(after, tseg_of[size_t(i)] >= 0 ? tsegs[size_t(tseg_of[size_t(i)])].last : i);
+      }
+      if (after < 0) continue;
+      HOff h;
+      h.v = v;
+      h.seg = int(ti);
+      h.from = tseg_of[size_t(p)] >= 0 ? tsegs[size_t(tseg_of[size_t(p)])].last : p;
+      h.after = after;
+      if (halo.on) {  // ghost rows from the layer's forward exchange: copy after it (h_store_value)
+        const auto hv = halo_values(ts.first);
+        h.late = std::find(hv.begin(), hv.end(), v) != hv.end();
+      }
+      h.host_off = h_host_need / int64_t(sizeof(fp));
+      h_host_need += (N * values[size_t(v)].width() + 63) / 64 * 64 * int64_t(sizeof(fp));
+      h_seg[ti] = int(h_list.size());
+      h_conv[size_t(ts.first)] = v;
+      h_list.push_back(h);
+    }
+  if (!h_list.empty()) {
+    // rows of earlier tiles stay cached (first in, first out) for the later tiles that share them: tiles of
+    // contiguous receivers sweep the structure, so the cache holds four tiles' senders, and at least twice those of
+    // a 32k-row tile (about the rows within reach of the sweep front; small tiles revisit rows only a plane later)
+    const int64_t big = int64_t(1) << 15, ns = h_senders(tr);
+    const int64_t wide = tr < big && N > big ? h_senders(big) : 0;
+    h_cap = std::min<int64_t>(N, std::max(4 * ns, 2 * wide));
+    const int64_t per_row_edges = N ? (g.E + N - 1) / N : 0;
+    h_aux_need = 4 * (N + 10 * (h_cap + 1) + 2 * tr * per_row_edges) + (int64_t(1) << 20);
+    // the prefetch's second set of tile lists and regenerated edges (32 bytes per tile edge)
+    if (h_prefetch) h_aux_need += 32 * 2 * tr * per_row_edges;
+  }
+
+  // lifetimes: forward buffer, replay buffer (replayed values) and gradient of every graph-sized value
+  struct Life {
+    int lo = INT32_MAX, hi = -1;
+    void add(int x) {
+      lo = std::min(lo, x);
+      hi = std::max(hi, x);
+    }
+  };
+  std::vector<Life> d_fwd(static_cast<size_t>(n_val)), d_rep(static_cast<size_t>(n_val)), g(static_cast<size_t>(n_val));
+  auto read = [&](int v, int when) {
+    const int p = producer[size_t(v)];
+    if (p >= 0 && t_rep[size_t(p)] >= 0 && when > t_rep[size_t(p)]) d_rep[size_t(v)].add(when);
+    else d_fwd[size_t(v)].add(when);
+  };
+  for (int i = 0; i < n_ops; ++i) {
+    const COp& op = *ops[size_t(i)];
+    const int fl = f_lo[size_t(i)], fh = f_hi[size_t(i)], bl = b_lo[size_t(i)], bh = b_hi[size_t(i)];
+    if (op.out >= 0 && !is_local(i, op.out)) {
+      d_fwd[size_t(op.out)].add(fl);
+      d_fwd[size_t(op.out)].add(fh);
+      if (t_rep[size_t(i)] >= 0) d_rep[size_t(op.out)].add(t_rep[size_t(i)]);
+    }
+    for (int k : op.in) {
+      if (is_local(i, k)) continue;
+      read(k, fl);
+      read(k, fh);
+      if (t_rep[size_t(i)] >= 0) read(k, t_rep[size_t(i)]);
+      if (runs[size_t(i)] && values[size_t(k)].needs_grad) {  // backward of op i accumulates into grad k
+        g[size_t(k)].add(bl);
+        g[size_t(k)].add(bh);
+      }
+    }
+    if (runs[size_t(i)]) {
+      for (int k : reads[size_t(i)])
+        if (!is_local(i, k) && h_conv[size_t(i)] != k) {  // (an offloaded input is read from host memory)
+          read(k, bl);
+          read(k, bh);
+        }
+      if (op.out >= 0 && !is_local(i, op.out)) {  // backward of op i reads its output gradient
+        g[size_t(op.out)].add(bl);
+        g[size_t(op.out)].add(bh);
+      }
+    }
+  }
+  for (const TSeg& ts : tsegs)  // inputs of a tile's replayed ops are read during the whole block
+    for (int j : ts.replay)
+      for (int k : ops[size_t(j)]->in)
+        if (!is_local(j, k) && h_conv[size_t(j)] != k) {
+          read(k, b_lo[size_t(j)]);
+          read(k, b_hi[size_t(j)]);
+        }
+  for (int k : out_values)  // read back after the call (node_output)
+    if (planned(k) && producer[size_t(k)] >= 0) read(k, t);  // t: after the last event
+  for (int k : grad_out_values)  // gradients read back after the call (grad_system_sums)
+    if (grads && planned(k) && producer[size_t(k)] >= 0 && values[size_t(k)].needs_grad && g[size_t(k)].hi >= 0)
+      g[size_t(k)].add(t);
+  energy_tiled = E_id < n_val && local_any[size_t(E_id)];
+  geo_tiled = false;
+  y_tiled = !tsegs.empty();
+  for (int i = 0; i < n_ops && y_tiled; ++i) {
+    const bool conv = ops[size_t(i)]->tag == "conv";
+    if (conv && tseg_first[size_t(i)] < 0) y_tiled = false;
+    for (size_t q = 0; q < ops[size_t(i)]->in.size(); ++q)
+      if (ops[size_t(i)]->in[q] == Y_id && !(conv && q == 1)) y_tiled = false;
+  }
+  if (geo_off) y_tiled = false;  // graph-sized geometry and harmonics chosen (choose_geo)
+  geo_tiled = y_tiled;  // and nothing outside a tiled layer reads edge geometry (r or its value)
+  static const std::set<std::string> geometry_ops = {"conv", "edge_sum", "zbl", "edge_mlp"};
+  for (int i = 0; i < n_ops && geo_tiled; ++i) {
+    const COp& op = *ops[size_t(i)];
+    bool reads = geometry_ops.count(op.tag) > 0;
+    // radial only provides spline tables; the exact MLP materialises its weights from graph-sized geometry,
+    // except in a tiled plan with per-view weights (TM_REX_VIEW), where its consumers do it per view
+    const bool rex_graph = radial_exact(op) && !(rex_view_on() && !tsegs.empty());
+    for (int v : op.in) reads = reads || (v == r_id && (op.tag != "radial" || rex_graph));
+    if (reads && tseg_of[size_t(i)] < 0) geo_tiled = false;
+  }
+  if (grads && E_id < n_val && values[size_t(E_id)].needs_grad && !energy_tiled) g[size_t(E_id)].add(T0);
+
+  struct Buf {
+    fp** dst;
+    int64_t size, off;
+    int lo, hi;
+  };
+  std::vector<Buf> bufs;
+  keep_glob.assign(size_t(n_val), nullptr);
+  for (const TSeg& ts : tsegs)  // kept values live from the layer's forward to the end of its backward
+    for (int v : ts.keep) {
+      const int lo = t_fwd[size_t(ts.first)];
+      int hi = lo;
+      for (int i = ts.first; i <= ts.last; ++i) hi = std::max({hi, f_hi[size_t(i)], b_hi[size_t(i)]});
+      // (host keep: a ring of two tiles' rows)
+      const bool ring = std::find(ts.hkeep.begin(), ts.hkeep.end(), v) != ts.hkeep.end();
+      bufs.push_back({&keep_glob[size_t(v)], ((ring ? 2 * tr : N) * values[size_t(v)].width() + 63) / 64 * 64, 0, lo,
+                      hi});
+    }
+  data_fwd.assign(size_t(n_val), nullptr);
+  data_rep.assign(size_t(n_val), nullptr);
+  grad_glob.assign(size_t(n_val), nullptr);
+  h_cache_glob.assign(size_t(n_val), nullptr);
+  for (const HOff& h : h_list) {  // the row cache of an offloaded input: during its layer's backward block
+    const int f = tsegs[size_t(h.seg)].first;
+    bufs.push_back({&h_cache_glob[size_t(h.v)], (h_cap * values[size_t(h.v)].width() + 63) / 64 * 64, 0,
+                    b_lo[size_t(f)], b_hi[size_t(f)]});
+  }
+  auto align = [](int64_t n) { return (n + 63) / 64 * 64; };  // 256 B in fp32
+  for (int k = 0; k < n_val; ++k) {
+    DValue& v = values[size_t(k)];
+    const int64_t n = N * v.width();
+    if (v.kind == Kind::Edge) continue;  // edge values are sized by compute() (Ne rows), not here
+    if (!planned(k) || producer[size_t(k)] < 0) {  // not planned: own buffers, zeroed up front
+      if (dry) continue;
+      v.data.ensure(size_t(n));
+      if (v.needs_grad) v.grad.ensure(size_t(n));
+      continue;
+    }
+    if (local_any[size_t(k)]) continue;  // tile buffers only
+    bufs.push_back({&data_fwd[size_t(k)], align(n), 0, d_fwd[size_t(k)].lo, d_fwd[size_t(k)].hi});
+    if (d_rep[size_t(k)].hi >= 0)
+      bufs.push_back({&data_rep[size_t(k)], align(n), 0, d_rep[size_t(k)].lo, d_rep[size_t(k)].hi});
+    if (grads && v.needs_grad && g[size_t(k)].hi >= 0)
+      bufs.push_back({&grad_glob[size_t(k)], align(n), 0, g[size_t(k)].lo, g[size_t(k)].hi});
+  }
+  // arenas from 1 GiB: the best of a few first-fit orders (at the capacity limit first fit by size alone left 2% of
+  // the arena unused at its peak, OMAT-0 medium tiled with the host offload); small ones keep first fit by size,
+  // since small graphs re-plan every call and the extra placements cost 0.1 ms there
+  int arena_order = 0;
+  int64_t total = detail::place_lifetimes(bufs);
+  if (total * int64_t(sizeof(fp)) >= (int64_t(1) << 30)) total = detail::place_lifetimes_best(bufs, &arena_order);
+  // Tile arena: every tiled segment lays out its buffers from offset 0 (segments never run at the same
+  // time), and inside a segment by lifetime over one tile's schedule: the forward ops, then the replayed ops
+  // and the backward ops in reverse. Local values have a forward and a backward (replay) data buffer and a
+  // gradient that is zeroed when its lifetime starts; proxies keep one buffer for the whole tile.
+  int64_t tile_total = 0;
+  if (!dry)
+    for (auto& op : ops) op->overwrite.assign(op->in.size(), 0);
+  // the op whose backward first writes gradient k overwrites it instead of a zeroing pass, when it can
+  auto try_overwrite = [&](int i, int k) {
+    COp& op = *ops[size_t(i)];
+    int q = -1, uses = 0;
+    for (size_t j = 0; j < op.in.size(); ++j)
+      if (op.in[j] == k) {
+        q = int(j);
+        ++uses;
+      }
+    if (dry || uses != 1 || !op.may_overwrite(q)) return false;
+    op.overwrite[size_t(q)] = 1;
+    return true;
+  };
+  for (TSeg& ts : tsegs) {
+    ts.d_off_b.assign(size_t(n_val), -1);
+    ts.zero_at.clear();
+    ts.seed_at = -1;
+    const int m = ts.last - ts.first + 1, F = m;
+    std::vector<int> rpos(static_cast<size_t>(n_ops), -1);
+    for (size_t q = 0; q < ts.replay.size(); ++q) rpos[size_t(ts.replay[q])] = int(q);
+    const int nrep = int(ts.replay.size()), T = F + 1 + nrep + m;
+    auto tf = [&](int j) { return j - ts.first; };
+    auto tr_ = [&](int j) { return F + 1 + rpos[size_t(j)]; };
+    auto tb = [&](int j) { return F + 1 + nrep + (ts.last - j); };
+    struct TBuf {
+      int v, kind;  // 0 forward data, 1 backward data, 2 gradient, 3 proxy data, 4 proxy gradient
+      int64_t size, off;
+      int lo, hi;
+    };
+    std::vector<TBuf> tb_list;
+    auto in_seg = [&](int j) { return j >= ts.first && j <= ts.last; };
+    for (int v : ts.local) {
+      const int p = producer[size_t(v)];
+      const int64_t sz = align(tr * values[size_t(v)].width());
+      int fhi = tf(p), bhi = -1, glo = INT32_MAX, ghi = -1;
+      for (int j = ts.first; j <= ts.last; ++j) {
+        const COp& op = *ops[size_t(j)];
+        const bool reads_in = std::find(op.in.begin(), op.in.end(), v) != op.in.end();
+        if (reads_in) {
+          fhi = std::max(fhi, tf(j));
+          if (rpos[size_t(j)] >= 0) bhi = std::max(bhi, tr_(j));
+          if (runs[size_t(j)] && values[size_t(v)].needs_grad) {
+            glo = std::min(glo, tb(j));
+            ghi = std::max(ghi, tb(j));
+          }
+        }
+        if (runs[size_t(j)] && std::find(reads[size_t(j)].begin(), reads[size_t(j)].end(), v) != reads[size_t(j)].end())
+          bhi = std::max(bhi, tb(j));
+      }
+      const bool kept = std::find(ts.keep.begin(), ts.keep.end(), v) != ts.keep.end();
+      // a kept value lives in its keep buffer (tile_bind): no tile buffer beyond the forward schedule, none in
+      // the backward
+      tb_list.push_back({v, 0, kept ? 0 : sz, 0, tf(p), fhi});
+      const bool ring = std::find(ts.hkeep.begin(), ts.hkeep.end(), v) != ts.hkeep.end();  // replays into its ring slot
+      if (rpos[size_t(p)] >= 0 && !ring) tb_list.push_back({v, 1, sz, 0, tr_(p), std::max(tr_(p), bhi)});
+      if (grads && values[size_t(v)].needs_grad && runs[size_t(p)]) {  // the producer's backward reads it
+        glo = std::min(glo, tb(p));
+        ghi = std::max(ghi, tb(p));
+      }
+      if (grads && values[size_t(v)].needs_grad && ghi >= 0) tb_list.push_back({v, 2, sz, 0, glo, ghi});
+    }
+    for (int v : ts.proxied) {
+      const int64_t sz = align(tr * values[size_t(v)].width());
+      tb_list.push_back({v, 3, sz, 0, 0, T});
+      const bool has_grad = grads && values[size_t(v)].needs_grad && g[size_t(v)].hi >= 0;
+      if (std::find(ts.gprox.begin(), ts.gprox.end(), v) != ts.gprox.end() && has_grad)
+        tb_list.push_back({v, 4, sz, 0, F + 1, T});
+    }
+    const int64_t top = detail::place_lifetimes(tb_list);
+    for (const TBuf& b : tb_list) {
+      if (b.kind == 0 || b.kind == 3) ts.d_off[size_t(b.v)] = b.off;
+      else if (b.kind == 1) ts.d_off_b[size_t(b.v)] = b.off;
+      else ts.g_off[size_t(b.v)] = b.off;
+      if (b.kind == 2) {  // zero (or seed) a local gradient right before its first backward step
+        const int j = ts.last - (b.lo - (F + 1 + nrep));
+        if (ts.seed_energy && b.v == E_id) ts.seed_at = j;
+        else if (!try_overwrite(j, b.v)) ts.zero_at[j].push_back({b.off, values[size_t(b.v)].width()});
+      }
+    }
+    (void)in_seg;
+    tile_total = std::max(tile_total, top);
+  }
+  if (dry) {
+    plan_key[0] = -1;  // the state above belongs to the dry run: the next real call plans again
+    return total + tile_total;
+  }
+  if (!h_list.empty() && !h_ensure_host(h_host_need)) {
+    // not enough host memory, or the pinned allocation failed: plan without the offload (out of memory as before)
+    h_offload = false;
+    return plan(N, grads, tr, dry);
+  }
+  if (h_list.empty() && (h_host || h_slot.p)) h_free_host();  // (and the device bookkeeping)
+  if (hk_need > 0 && !hk_ensure_host(hk_need)) {  // host keep: no pinned memory after all, replay as before
+    hk_plan = false;
+    return plan(N, grads, tr, dry);
+  }
+  if (hk_need == 0 && hk_host) hk_free_host();
+  if (hk_dev_need > 0 && hk_need > 0) {  // device keep (round 2): beside the host keep only
+    try {
+      const fp* const d0 = hk_dev.p;
+      hk_dev.ensure(size_t(hk_dev_need));
+      if (hk_dev.p != d0) stale_graph();
+    } catch (const std::exception&) {  // no room after all: those tiles replay
+      (void)cudaGetLastError();
+      hk_dev = DBuf<fp>();
+      for (auto& s : hk_dsel_l) std::fill(s.begin(), s.end(), char(0));
+      hk_dev_need = hk_dev_tiles = 0;
+    }
+  } else {
+    for (auto& s : hk_dsel_l) std::fill(s.begin(), s.end(), char(0));
+    hk_dev_need = hk_dev_tiles = 0;
+    if (hk_dev.p) hk_dev = DBuf<fp>();
+  }
+  if (geo_tiled) {  // graph-sized edge state a fully tiled plan never reads: free it before the arena
+    DGraph& gr = this->g;  // (the local g holds gradient lifetimes)
+    gr.receiver = DBuf<int32_t>();
+    gr.has_receiver = false;
+    gr.send_edges32 = DBuf<int32_t>();
+    gr.send_ptr = DBuf<int64_t>();
+    gr.sys_edges = DBuf<int32_t>();
+    gr.sys_edge_ptr = DBuf<int64_t>();
+    gr.has_transpose = gr.has_sys_edges = false;
+    gr.vec = DBuf<double>();
+    gr.r = DBuf<double>();
+    g_vec = DBuf<double>();
+    if (regen_want) {  // senders and image shifts are rebuilt per tile: drop them before the arena
+      regen_active = true;
+      if (gr.sender.p) {
+        static const bool check = env_flag("TM_REGEN_CHECK");
+        if (check) check_regen();
+        gr.sender = DBuf<int32_t>();
+        gr.ishp = DBuf<uint8_t>();
+        gr.ish8 = DBuf<int8_t>();
+        gr.ish32 = DBuf<int32_t>();
+      }
+      // Host-offload planning may have materialised a counts-built graph. Once its edges are dropped again,
+      // a later plan using this graph version must be able to materialise them again (for example, tile_geometry=0).
+      if (gr.counts_built) gr.counts_only = true;
+    }
+  }
+
+  if (env_flag("TM_DEBUG")) {  // what is live when the node arena peaks
+    int tmax = 0;
+    int64_t best = -1;
+    for (int tt = 0; tt <= t; ++tt) {
+      int64_t sum = 0;
+      for (const Buf& b : bufs)
+        if (b.lo <= tt && tt <= b.hi) sum += b.size;
+      if (sum > best) {
+        best = sum;
+        tmax = tt;
+      }
+    }
+    fprintf(stderr, "arena: %.2f KB/atom total (placement order %d), peak %.2f KB/atom at t=%d of %d:",
+            N ? total * 4.0 / 1024 / N : 0.0, arena_order, N ? best * 4.0 / 1024 / N : 0.0, tmax, t);
+    for (const Buf& b : bufs)
+      if (b.lo <= tmax && tmax <= b.hi) {
+        int k = -1;
+        const char* kind = "?";
+        for (int q = 0; q < n_val; ++q) {
+          if (b.dst == &data_fwd[size_t(q)]) { k = q; kind = "data"; }
+          if (b.dst == &data_rep[size_t(q)]) { k = q; kind = "replay"; }
+          if (b.dst == &grad_glob[size_t(q)]) { k = q; kind = "grad"; }
+          if (b.dst == &keep_glob[size_t(q)]) { k = q; kind = "keep"; }
+          if (b.dst == &h_cache_glob[size_t(q)]) { k = q; kind = "hcache"; }
+        }
+        fprintf(stderr, " %d.%s(%s,%.2f KB,[%d,%d])", k, kind,
+                k >= 0 && producer[size_t(k)] >= 0 ? ops[size_t(producer[size_t(k)])]->tag.c_str() : "-",
+                N ? b.size * 4.0 / 1024 / N : 0.0, b.lo, b.hi);
+      }
+    fprintf(stderr, "\n");
+  }
+  fp* const old = arena.p;
+  size_t want = size_t(std::max<int64_t>(total, 1));
+  if (arena.p && want > arena.n) {
+    // a re-plan that needs a little more (atoms migrating between domains): 2% headroom when it fits, so
+    // the next rebuilds reuse the allocation instead of freeing and allocating tens of GB each time
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t extra = want / 50;
+    if (double(free_b) + double(arena.n) * sizeof(fp) > double(want + extra) * sizeof(fp) + double(size_t(1) << 30))
+      want += extra;
+  }
+  arena.ensure_exact(want);
+  if (arena.p != old) stale_graph();  // a captured graph holds the old addresses
+  arena_used = total;
+  for (const Buf& b : bufs) *b.dst = arena.p + b.off;
+  if (tile_total) {
+    fp* const told = tile_arena.p;
+    tile_arena.ensure_exact(size_t(tile_total));
+    if (tile_arena.p != told) stale_graph();
+  }
+  if (!h_list.empty()) {  // the row cache's bookkeeping (cuda_offload.cu)
+    std::vector<const void*> was;
+    for (auto* b :
+         {&h_slot, &h_owner, &h_stamp, &h_miss, &h_midx, &h_free, &h_fidx, &h_flist, &h_csp, &h_csnd, &h_mrow})
+      was.push_back(b->p);
+    h_slot.ensure_exact(size_t(std::max<int64_t>(N, 1)));
+    for (auto* b : {&h_owner, &h_stamp, &h_miss, &h_midx, &h_free, &h_fidx, &h_flist, &h_csp, &h_mrow})
+      b->ensure_exact(size_t(h_cap + 1));
+    h_csnd.ensure_exact(size_t(std::max<int64_t>(tile_max_edges, 1)));
+    h_head.ensure_exact(1);
+    h_stat.ensure_exact(1);
+    size_t tb = 0, tb2 = 0;
+    CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, h_miss.p, h_midx.p, int(h_cap + 1), stream));
+    CK(cub::DeviceScan::ExclusiveSum(nullptr, tb2, h_free.p, h_fidx.p, int(h_cap + 1), stream));
+    h_tmp.ensure_exact(std::max<size_t>({tb, tb2, 1}));
+    size_t k = 0;
+    for (auto* b :
+         {&h_slot, &h_owner, &h_stamp, &h_miss, &h_midx, &h_free, &h_fidx, &h_flist, &h_csp, &h_csnd, &h_mrow})
+      if (b->p != was[k++]) stale_graph();
+  }
+
+  zero_before.assign(size_t(n_ops), {});
+  zero_init.clear();
+  for (TSeg& ts : tsegs) ts.zero_block.clear();
+  for (int k = 0; k < n_val; ++k) {
+    DValue& v = values[size_t(k)];
+    if (!planned(k) || producer[size_t(k)] < 0) continue;
+    const int64_t n = N * v.width();
+    if (local_any[size_t(k)]) {  // bound to tile buffers inside its segment only
+      v.data.view(nullptr, 0);
+      v.grad.view(nullptr, 0);
+      continue;
+    }
+    v.data.view(data_fwd[size_t(k)], size_t(n));
+    v.grad.view(grad_glob[size_t(k)], grad_glob[size_t(k)] ? size_t(n) : 0);
+    if (!grad_glob[size_t(k)]) continue;
+    const int lo = g[size_t(k)].lo;
+    if (lo == T0) {
+      zero_init.push_back({grad_glob[size_t(k)], n});
+      continue;
+    }
+    bool done = false;
+    for (TSeg& ts : tsegs)
+      if (b_lo[size_t(ts.first)] >= 0 && lo >= b_lo[size_t(ts.first)] && lo <= b_hi[size_t(ts.first)]) {
+        ts.zero_block.push_back({grad_glob[size_t(k)], n});
+        done = true;
+      }
+    if (done) continue;
+    for (int i = 0; i < n_ops; ++i)
+      if (t_bwd[size_t(i)] == lo) {
+        const bool ow = tseg_of[size_t(i)] < 0 && try_overwrite(i, k);
+        if (!ow) zero_before[size_t(i)].push_back({grad_glob[size_t(k)], n});
+        if (env_flag("TM_DEBUG"))
+          fprintf(stderr, "grad %d (width %lld): first writer %s%s\n", k, (long long)v.width(),
+                  ops[size_t(i)]->tag.c_str(), ow ? " overwrites" : " after zeroing");
+      }
+  }
+  plan_key[0] = N;
+  plan_key[1] = int64_t(checkpoint);
+  plan_key[2] = int64_t(grads);
+  plan_key[3] = tr;
+  plan_key[4] = int64_t(tile_keep);
+  plan_key[5] = version;  // a new graph plans again (it frees graph-sized edge state)
+  plan_key[6] = int64_t(h_offload);
+  plan_key[7] = int64_t(hk_plan);
+  active_tile_rows = tr;
+  return total;
+}
+
+// Tiled plans move every row-local op to the end of the earliest segment (conv to conv) that already holds
+// all its inputs, e.g. a layer's readout that the program lists after the next conv; values that otherwise
+// cross a layer boundary then stay tile-local. A moved op lands after everything it followed in its new
+// segment, so the gradient contributions to its inputs keep their reverse order. Untiled plans use the
+// program order, so they stay bit-identical.
+void CudaEngineImpl::reorder_ops(bool tiled) {
+  for (size_t i = 0; i < ops.size(); ++i)
+    if (ops[i]->order < 0) ops[i]->order = int(i);
+  std::stable_sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
+  if (!tiled) return;
+  const int n_ops = int(ops.size());
+  std::vector<int> prod_seg(values.size(), 0);
+  std::vector<std::vector<int>> segs(1);
+  for (int i = 0; i < n_ops; ++i) {
+    const COp& op = *ops[size_t(i)];
+    if (op.tag == "conv") segs.emplace_back();
+    int at = int(segs.size()) - 1;
+    if (op.tag != "conv" && row_local_ops().count(op.tag)) {
+      int need = 0;
+      for (int v : op.in) need = std::max(need, prod_seg[size_t(v)]);
+      at = std::min(at, need);
+    }
+    segs[size_t(at)].push_back(i);
+    if (op.out >= 0) prod_seg[size_t(op.out)] = at;
+  }
+  // a row-local op that reads only edge values (ZBL) goes to the layer of its first consumer, right after
+  // that layer's conv, so that nothing outside a tiled layer reads edge geometry
+  std::vector<int> cons_seg(values.size(), INT32_MAX);
+  for (size_t k = 0; k < segs.size(); ++k)
+    for (int i : segs[k])
+      for (int v : ops[size_t(i)]->in) cons_seg[size_t(v)] = std::min(cons_seg[size_t(v)], int(k));
+  for (size_t k = 0; k < segs.size(); ++k)
+    for (size_t q = 0; q < segs[k].size(); ++q) {
+      const COp& op = *ops[size_t(segs[k][q])];
+      if (op.tag == "conv" || !row_local_ops().count(op.tag) || op.out < 0) continue;
+      bool edge_only = !op.in.empty();
+      for (int v : op.in) edge_only = edge_only && values[size_t(v)].kind == Kind::Edge;
+      const int to = cons_seg[size_t(op.out)];
+      if (!edge_only || to == INT32_MAX || to <= int(k) || segs[size_t(to)].empty() ||
+          ops[size_t(segs[size_t(to)][0])]->tag != "conv")
+        continue;
+      const int i = segs[k][q];
+      segs[k].erase(segs[k].begin() + q--);
+      segs[size_t(to)].insert(segs[size_t(to)].begin() + 1, i);
+    }
+  std::vector<std::unique_ptr<COp>> moved;
+  for (const auto& sg : segs)
+    for (int i : sg) moved.push_back(std::move(ops[size_t(i)]));
+  bool changed = false;
+  for (size_t i = 0; i < moved.size(); ++i) changed = changed || moved[i]->order != int(i);
+  ops = std::move(moved);
+  if (changed) stale_graph();
+}
+
+// Device bytes the choosers (tile size, checkpoint, offload, lazy lists, keep, geometry, host keep, gH buffer) may count
+// as room on top of cudaMemGetInfo's free memory: every buffer this engine holds between calls that a call frees,
+// reuses or finds missing again, so the estimates (which size those buffers afresh) see the same room on the second
+// call as on the first. One sum for all choosers (a chooser that left some out saw 1-2 GiB less on the second call
+// of a near-full device: the gH buffer, W3 round 4). Groups: the node arena and tile buffers, the edge geometry,
+// the host offload's own buffers, the tile sender lists and their build scratch, the graph arrays a device-built
+// graph keeps (transposes, per-system edge lists, block lists), the gH block scratch. `graph_arrays`: also the graph
+// itself (sender, receiver, edge permutation, image shifts), which the untiled estimate of the gH buffer counts as room
+// beside the plan (the graph is there on every call, so the choice is the same; without it 1M atoms fp32 lost the
+// buffer: 2.60 s instead of 2.27 s per call).
+int64_t CudaEngineImpl::room_held(const char* who, size_t free_b, bool graph_arrays) const {
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  int64_t edge_vals = 0;  // the per-edge values (harmonics, radial weights, r): sized by compute, kept between calls
+  for (const DValue& v : values)
+    if (v.kind == Kind::Edge) edge_vals += bytes(v.data.own) + bytes(v.grad.own);
+  const int64_t node = bytes(arena) + bytes(tile_arena) + edge_vals + bytes(tile_y) + bytes(tile_gy) + bytes(hk_dev);
+  const int64_t geo = bytes(g.vec) + bytes(g.r) + bytes(g_vec) + bytes(tile_vec) + bytes(tile_r) + bytes(tile_dvec) +
+                      rex_held(*this) + loc_held() + bytes(gh_edge) + bytes(f_int) + bytes(w_node) + bytes(tile_w) +
+                      bytes(vir_acc) + bytes(tile_gr) + bytes(tile_rcv);  // (the last six: per-atom forces and virial, the tile's
+                                                                         // gradients and receivers, which tiled_need counts)
+  const int64_t off = h_held();
+  const int64_t lists = bytes(t_snodes) + bytes(t_sedges) + bytes(t_sptr) + bytes(ts_snodes) + bytes(ts_sedges) +
+                        bytes(ts_sptr) + bytes(ts_snodes1) + bytes(ts_sedges1) + bytes(ts_sptr1) + bytes(lz_keys) +
+                        bytes(lz_vals) + bytes(lz_flag) + bytes(lz_idx) + bytes(lz_tmp);
+  const int64_t graph = bytes(g.send_edges32) + bytes(g.send_ptr) + bytes(g.sys_edges) + bytes(g.sys_edge_ptr) +
+                        bytes(c_snodes) + bytes(c_sedges) + bytes(c_sptr) + bytes(g.sender_keep) + bytes(g.ishp_keep);
+  const int64_t base = graph_arrays ? bytes(g.sender) + bytes(g.receiver) + bytes(g.edge_perm) + bytes(g.ishp) + bytes(g.ish8) +
+                                bytes(g.ish32)
+                          : 0;
+  const int64_t sub = gh_sub_held();
+  // buffers a call allocates after the choices and keeps (the ~0.1 GiB call 2 saw less than call 1): the
+  // per-tile regenerated edges and their sort scratch (80 MiB at 10M atoms fp32 with 32k-row tiles) and the per-atom
+  // outputs and scratch (final node energies, virial partials, per-atom virials; 9.6 MiB at 1M fp64)
+  const int64_t later = bytes(rg_key) + bytes(rg_key2) + bytes(rg_val) + bytes(rg_val2) + bytes(rg_snd) + bytes(rg_sh) +
+                        bytes(rg_seg) + bytes(rg_tmp) + bytes(tile_snd) + bytes(tile_sh) + bytes(tile_snd1) +
+                        bytes(tile_sh1) + bytes(final_node_energy) + bytes(vir_part) + bytes(scratch) + bytes(atom_w);
+  // minus what the caller keeps beside the engine (engine.reserve_external): every chooser sees that much less
+  const int64_t sum = node + geo + off + lists + graph + base + sub + later - reserve_ext;
+  if (who && env_flag("TM_DEBUG")) {
+    fprintf(stderr, "room[%s]: free %.3f + held %.3f = %.3f GiB (node %.3f geo %.3f offload %.3f lists %.3f graph %.3f base %.3f gh-sub %.3f later %.3f reserve -%.3f)\n",
+            who, free_b / 1073741824.0, sum / 1073741824.0, (double(free_b) + double(sum)) / 1073741824.0,
+            node / 1073741824.0, geo / 1073741824.0, off / 1073741824.0, lists / 1073741824.0, graph / 1073741824.0,
+            base / 1073741824.0, sub / 1073741824.0, later / 1073741824.0, reserve_ext / 1073741824.0);
+  }
+  return sum;
+}
+
+// Tile only if the untiled plan does not fit: free device memory plus what the engine holds now for the
+// buffers that differ between the two (node arena, tile arena, harmonics), with a 15% margin and room for
+// edge geometry that grows with Ne. The largest power-of-two tile whose tiled plan fits wins (fewer, larger
+// tiles are faster, but beyond 32k rows the tile arena grows without a measurable gain, so that is the cap);
+// if none fits, the smallest is used and the allocation reports out-of-memory.
+int64_t CudaEngineImpl::choose_tile_rows(int64_t N, int64_t Ne, bool grads) {
+  int64_t* key = choose_key;
+  int64_t& chosen = chosen_rows;
+  // The estimate of a tiled plan for these tile rows, with the per-atom virial buffer not counted when the plan will
+  // not allocate it: per-system virial sums (vir_per_sys) whenever the tile lists will be lazy (choose_lazy, whose
+  // room only shrinks until compute() asks it again) and the systems are few.
+  auto need_at = [&](int64_t rows) {
+    est_wnode_free = false;
+    const bool lean =
+        grads && est_S <= 64 && node_virial != 1 && (node_virial == 0 || choose_lazy(N, Ne, grads, rows, true));
+    est_wnode_free = lean;
+    const int64_t need = tiled_need(N, Ne, grads, rows);
+    est_wnode_free = false;
+    return need;
+  };
+  // Near the capacity limit (chosen_fallback) the choice stands while Ne stays within 0.1% of the Ne it was made for:
+  // MD steps and jittered calls change Ne slightly, and re-choosing from the estimate each call would undo the regrown
+  // tiles (the edge count moves the graph's memory by a few MB there, far inside the reserves).
+  const bool same_ne = key[1] == Ne || (chosen_fallback && std::llabs(key[1] - Ne) * 1000 <= key[1]);
+  if (key[0] == N && same_ne && key[2] == int64_t(grads) && key[3] == int64_t(checkpoint)) {
+    h_offload = h_chosen;
+    if (!chosen_fallback || regrown || last_free_after < 0 || !regrow_tiles) return chosen;
+    // A call with these tiles has run: grow them while the extra estimated need stays within a share (0.9,
+    // TM_TILE_REGROW_SHARE) of what was actually free at its end above a reserve (the absolute estimate
+    // is conservative by a few GiB at 12M atoms, the difference between tile sizes is not).
+    regrown = true;
+    // measured, not estimated: a 1 GiB reserve is enough here (the estimate-based fallback keeps 2 GiB)
+    const double slack = tile_regrow_share() *
+                         std::max(0.0, double(last_free_after) - double(reserve_ext) - double(int64_t(1) << 30));
+    const uint32_t keep0 = tile_keep;
+    tile_keep = 0;
+    const double base = double(need_at(chosen));
+    for (int64_t rows = int64_t(1) << 15; rows > chosen; rows >>= 1)
+      if (rows < N && double(need_at(rows)) - base <= slack) {
+        chosen = rows;
+        break;
+      }
+    tile_keep = keep0;
+    if (env_flag("TM_DEBUG"))
+      fprintf(stderr, "tiles: regrown from measured free memory to %lld rows (slack %.2f GiB)\n", (long long)chosen,
+              slack / 1073741824.0);
+    return chosen;
+  }
+  chosen_fallback = regrown = false;
+  last_free_after = -1;
+  h_offload = false;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  const int64_t nY = Yv.cols, fsz = int64_t(sizeof(fp));
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("tiles", free_b);
+  const int64_t geo_held = 0;  // (one sum for every chooser: room_held)
+  double avail = 0.85 * double(int64_t(free_b) + held);
+  int64_t drop = 0;  // graph arrays the plan frees before it allocates, counted only with the host offload
+  // graph-sized edge geometry (vec, r, dE/dvec, the r value and its gradient) unless the plan tiles it
+  const int64_t geometry = Ne * (56 + 2 * fsz);
+  const int64_t untiled =
+      plan(N, grads, 0, true) * fsz + Ne * nY * fsz * (grads ? 2 : 1) + geometry + rex_need(*this, Ne) +
+      conv_loc_bytes(*this, Ne) + lr_need_new(N);
+  chosen = 0;
+  if (double(untiled) > avail) {
+    chosen = 1024;
+    const uint32_t keep0 = tile_keep;
+    tile_keep = 0;  // the tile size is chosen for the replaying plan; keeping is decided afterwards
+    h_offload = h_mode == 1 && grads;  // forced on: the plan will use it
+    bool fit = false;
+    auto pick = [&] {
+      for (int64_t rows = int64_t(1) << 15; rows >= 1024; rows >>= 1) {
+        if (rows >= N) continue;
+        const int64_t need = need_at(rows);
+        if (env_flag("TM_DEBUG"))
+          fprintf(stderr, "tiles: %lld rows%s need %.2f GiB of %.2f GiB (free %.2f, held %.2f)\n", (long long)rows,
+                  h_offload ? " (host offload)" : "", need / 1073741824.0, avail / 1073741824.0,
+                  free_b / 1073741824.0, (held + geo_held) / 1073741824.0);
+        if (h_offload && h_mode < 0 && !h_host_room(h_host_need)) {  // automatic: only with room in host memory
+          h_offload = false;
+          return;
+        }
+        if (double(need) <= avail) {
+          chosen = rows;
+          fit = true;
+          return;
+        }
+      }
+    };
+    pick();
+    if (!fit && h_mode < 0 && grads) {  // no tile size fits: with the conv inputs in host memory (cuda_offload.cu)
+      h_offload = true;
+      if (g.counts_only && cells_version == version && cl_xw.p) {  // the offload counts senders per tile (h_senders): regenerate
+        materialise_edges();  // them first, so the free memory and the edge arrays dropped below are the stored path's
+        size_t f2 = 0, t2 = 0;
+        CK(cudaMemGetInfo(&f2, &t2));
+        free_b = f2;
+      }
+      // and counting the graph arrays a fully tiled plan frees before it allocates (plan): the receivers,
+      // the sender transpose and per-system edges, and the senders and image shifts when they are regenerated
+      drop = bytes(g.receiver) + bytes(g.send_edges32) + bytes(g.send_ptr) + bytes(g.sys_edges) + bytes(g.sys_edge_ptr);
+      if (regen_mode != 0 && cells_version == version && g.internal_shifts && cl_xw.p)
+        drop += bytes(g.sender) + bytes(g.ishp) + bytes(g.ish8) + bytes(g.ish32);
+      avail = 0.85 * double(int64_t(free_b) + held + geo_held + drop);
+      pick();
+      if (!h_offload) drop = 0;  // no room in host memory: the fallback below as without the offload
+    }
+    // near the capacity limit: nothing fits under the margin, or only with the automatic host offload; and (W2,
+    // grow_tiles) whenever the margin alone held the tiles under 32k rows: each tile costs about 1.9 ms of launches
+    // and small GEMMs (12.0M atoms fitted 4k rows under the 15% margin, 2937 tiles, with 12 GiB to spare)
+    const bool near = chosen == 1024 || (h_offload && h_mode < 0) || grow_tiles;
+    if (near && N > chosen && chosen < (int64_t(1) << 15)) {
+      chosen_fallback = true;
+      // A system near the capacity limit. The estimate is conservative and small tiles are slow, so grow the tiles
+      // while the extra need over the chosen size stays within a share (0.9, TM_TILE_GROW_SHARE) of what is left above
+      // a 1 GiB reserve (near the limit the estimate is within a fraction of a GiB of the measured free memory).
+      const int64_t from = chosen;
+      const double raw = double(int64_t(free_b) + held + geo_held + drop);
+      const double base = double(need_at(from));
+      static const double reserve_gib = [] {  // TM_TILE_RESERVE_GB=2: the earlier reserve (A/B)
+        const char* v = std::getenv("TM_TILE_RESERVE_GB");
+        return v && *v ? std::atof(v) : 1.0;
+      }();
+      const double slack = tile_grow_share() * std::max(0.0, raw - base - reserve_gib * 1073741824.0);
+      for (int64_t rows = int64_t(1) << 15; rows > from; rows >>= 1)
+        if (rows < N && double(need_at(rows)) - base <= slack) {
+          chosen = rows;
+          break;
+        }
+      if (env_flag("TM_DEBUG"))
+        fprintf(stderr, "tiles: near the limit; %lld rows grown to %lld (slack %.2f GiB)\n", (long long)from,
+                (long long)chosen, slack / 1073741824.0);
+    }
+    tile_keep = keep0;
+  }
+  h_chosen = h_offload = h_offload && chosen > 0;
+  key[0] = N;
+  key[1] = Ne;
+  key[2] = int64_t(grads);
+  key[3] = int64_t(checkpoint);
+  return chosen;
+}
+
+// Fixed tile rows (engine.tile_rows, or a domain's owned rows): offload when the tiled plan without it does not fit
+// under choose_tile_rows' estimate and margin, and host memory has room (cuda_offload.cu).
+bool CudaEngineImpl::choose_offload(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  if (!grads || !rows || h_mode == 0) return false;
+  if (h_mode == 1) return true;
+  if (h_key[0] == N && h_key[1] == Ne && h_key[2] == rows && h_key[3] == int64_t(checkpoint)) return h_key_chosen;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("offload", free_b);
+  const double avail = 0.85 * double(int64_t(free_b) + held);
+  const uint32_t keep0 = tile_keep;
+  const bool off0 = h_offload;
+  tile_keep = 0;
+  h_offload = false;
+  const double need = double(tiled_need(N, Ne, grads, rows));
+  h_key_chosen = false;
+  if (need > avail) {
+    h_offload = true;
+    tiled_need(N, Ne, grads, rows);  // what the offload needs in host memory
+    h_key_chosen = h_host_room(h_host_need);
+  }
+  h_offload = off0;
+  tile_keep = keep0;
+  if (env_flag("TM_DEBUG"))
+    fprintf(stderr, "host offload: %lld-row plan needs %.2f GiB of %.2f GiB -> %s\n", (long long)rows,
+            need / 1073741824.0, avail / 1073741824.0, h_key_chosen ? "offload" : "no offload");
+  h_key[0] = N;
+  h_key[1] = Ne;
+  h_key[2] = rows;
+  h_key[3] = int64_t(checkpoint);
+  return h_key_chosen;
+}
+
+// Untiled calls (W1): checkpoint when the untiled plan without it does not fit, with the margin and the
+// estimate choose_tile_rows uses to decide whether to tile. Called with checkpoint = ckpt_user (false here).
+int64_t CudaEngineImpl::lr_need_new(int64_t N) const {
+  if (!lr) return 0;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  // the k-space geometry is held from the call before, so it is not in free memory either
+  return std::max<int64_t>(0, (6 * N + 9 * g.S) * 8 - bytes(lr_pos) - bytes(g_pos) - bytes(g_strain));
+}
+
+bool CudaEngineImpl::choose_checkpoint(int64_t N, int64_t Ne, bool grads) {
+  if (!grads || ckpt_mode == 0) return false;
+  if (ckpt_mode == 1) return true;
+  if (ckpt_key[0] == N && ckpt_key[1] == Ne && ckpt_key[2] == int64_t(grads)) return ckpt_chosen;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  const int64_t nY = Yv.cols, fsz = int64_t(sizeof(fp));
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("checkpoint", free_b);
+  const double avail = 0.85 * double(int64_t(free_b) + held);
+  const bool ck0 = checkpoint;
+  checkpoint = false;
+  const int64_t untiled = plan(N, grads, 0, true) * fsz + Ne * nY * fsz * 2 + Ne * (56 + 2 * fsz) + rex_need(*this, Ne) +
+                          conv_loc_bytes(*this, Ne) + lr_need_new(N);
+  checkpoint = ck0;
+  ckpt_chosen = double(untiled) > avail;
+  if (env_flag("TM_DEBUG"))
+    fprintf(stderr, "checkpoint: untiled plan needs %.2f GiB of %.2f GiB -> %s\n", untiled / 1073741824.0,
+            avail / 1073741824.0, ckpt_chosen ? "checkpoint" : "keep");
+  ckpt_key[0] = N;
+  ckpt_key[1] = Ne;
+  ckpt_key[2] = int64_t(grads);
+  return ckpt_chosen;
+}
+
+// Per-edge dE/dH rows for the conv sender pass (TM_CONV_GHBUF, W3): calls with gradients and no checkpointing,
+// from TM_CONV_GHBUF_MIN rows, when the plan of this call plus the rows fit under the choosers' 15% margin.
+// Untiled: choose_checkpoint's estimate with all Ne rows, else with the rows of the largest receiver block of
+// gh_chunk rows (the largest power of two from 2^20 down to 4096 that fits, plus 36 B/edge for the block sender
+// lists and their build; with sender_chunk_rows set, its blocks). Tiled: tiled_need for the chosen tiles (keep,
+// lazy lists, geometry as chosen) and the largest tile's edges, only away from the capacity limit (not when the
+// tile size was a fallback or grown from the headroom: those tiles and the regrow from the measured free memory
+// take that room). Called after the tile, checkpoint and trade-off choices, which never count the buffer, so
+// capacity is unchanged: without the room the call runs the sender kernels as before. Sets gh_rows, gh_chunk.
+bool CudaEngineImpl::choose_ghbuf(int64_t N, int64_t Ne, bool grads) {
+  const int64_t rows = active_tile_rows;
+  const bool rp = row_ptr_h.size() == size_t(N + 1);
+  auto block_edges = [&](int64_t R) {  // edges of the largest block of R receivers
+    if (!rp || R <= 0 || R >= N) return Ne;
+    int64_t m = 0;
+    for (int64_t n = 0; n < N; n += R) m = std::max(m, row_ptr_h[size_t(std::min(N, n + R))] - row_ptr_h[size_t(n)]);
+    return m;
+  };
+  auto sub_edges = [&](int64_t R) {  // edges of the largest block of R receivers counted from each tile's first row
+    int64_t m = 0;
+    for (int64_t t0 = 0; t0 < N; t0 += rows)
+      for (int64_t n = t0; n < std::min(N, t0 + rows); n += R)
+        m = std::max(m, row_ptr_h[size_t(std::min({N, t0 + rows, n + R}))] - row_ptr_h[size_t(n)]);
+    return m;
+  };
+  const int64_t user_chunk = !rows && sender_chunk > 0 && N > sender_chunk ? sender_chunk : 0;
+  gh_chunk = 0;
+  gh_rows = rows ? tile_max_edges : user_chunk ? block_edges(user_chunk) : Ne;
+  if (gh_mode == 0 || !grads || gh_cols <= 0 || checkpoint || Ne <= 0 || gh_rows <= 0) return false;
+  if (rows && chosen_fallback) return false;  // near the limit: the tiles take the headroom (grow_tiles, regrow)
+  // TM_CONV_GHBUF_SUB=R (tests, A/B): tiled calls always run in receiver blocks of R rows inside each tile
+  const int64_t sub_force = [] {  // (read per call: the tests set it)
+    const char* v = std::getenv("TM_CONV_GHBUF_SUB");
+    return v && *v ? std::atoll(v) : int64_t(0);
+  }();
+  if (rows && sub_force > 0 && sub_force < rows && rp && !user_chunk) {
+    gh_chunk = sub_force;
+    gh_rows = sub_edges(sub_force);
+    return true;
+  }
+  if (gh_mode == 1) return true;
+  static const int64_t min_rows = [] {
+    const char* v = std::getenv("TM_CONV_GHBUF_MIN");
+    return v && *v ? std::atoll(v) : int64_t(0);
+  }();
+  if (N < min_rows) return false;
+  const int64_t key[7] = {N, Ne, int64_t(grads), rows, int64_t(tile_keep), int64_t(lazy_lists) + 2 * int64_t(geo_off),
+                          user_chunk};
+  if (std::equal(key, key + 7, gh_key)) {
+    gh_chunk = gh_chunk_chosen;
+    gh_rows = gh_rows_chosen;
+    return gh_chosen;
+  }
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  const int64_t nY = Yv.cols, fsz = int64_t(sizeof(fp));
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("ghbuf", free_b, !rows);
+  const double avail = 0.85 * double(int64_t(free_b) + held);
+  gh_room = int64_t(free_b) + held;  // reported (memory_report: conv_gh_room)
+  const int64_t need = rows ? tiled_need(N, Ne, grads, rows)
+                            : plan(N, grads, 0, true) * fsz + Ne * nY * fsz * 2 + Ne * (56 + 2 * fsz) + rex_need(*this, Ne) +
+                                  conv_loc_bytes(*this, Ne);
+  gh_chosen = double(need + gh_rows * gh_cols * fsz) <= avail;
+  if (!gh_chosen && !rows && !user_chunk && rp) {  // receiver blocks: one block's rows at a time
+    for (int64_t R = int64_t(1) << 20; R >= 4096 && !gh_chosen; R >>= 1) {
+      if (R >= N) continue;
+      const int64_t m = block_edges(R);
+      if (double(need + 36 * Ne + m * gh_cols * fsz) <= avail) {
+        gh_chosen = true;
+        gh_chunk = R;
+        gh_rows = m;
+      }
+    }
+  }
+  if (!gh_chosen && rows && !user_chunk && rp) {  // receiver blocks inside each tile (per-block sender lists, gh_sub_build)
+    // blocks of R rows from the tile's start (R divides the tile rows, so the blocks are the same in every tile)
+    // with the block lists' scratch (64 B per tile edge: sorted list, keys, flags, scan, CUB temporaries)
+    for (int64_t R = rows >> 1; R >= 2048 && !gh_chosen; R >>= 1) {
+      const int64_t m = sub_edges(R);
+      if (double(need + 64 * tile_max_edges + m * gh_cols * fsz) <= avail) {
+        gh_chosen = true;
+        gh_chunk = R;
+        gh_rows = m;
+      }
+    }
+  }
+  if (env_flag("TM_DEBUG"))
+    fprintf(stderr, "conv gh buffer: %.2f GiB (%lld edges%s) beside a%s plan of %.2f GiB, %.2f GiB available -> %s\n",
+            double(gh_rows * gh_cols * fsz) / 1073741824.0, (long long)gh_rows,
+            gh_chunk ? (", blocks of " + std::to_string(gh_chunk) + " rows").c_str() : "", rows ? " tiled" : "n untiled",
+            need / 1073741824.0, avail / 1073741824.0, gh_chosen ? "on" : "off");
+  std::copy(key, key + 7, gh_key);
+  gh_chunk_chosen = gh_chunk;
+  gh_rows_chosen = gh_rows;
+  return gh_chosen;
+}
+
+int64_t CudaEngineImpl::tiled_need(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  const int64_t nY = values[size_t(Y_id)].cols, fsz = int64_t(sizeof(fp));
+  const int64_t per_row_edges = N ? (Ne + N - 1) / N : 0;
+  const int64_t arena_elems = plan(N, grads, rows, true);
+  const int64_t tile_edges = 2 * rows * per_row_edges;  // the largest tile, with room for uneven tiles
+  // fully tiled: the per-atom force buffer unless forces go straight into the caller's array (f_int), the per-atom
+  // virial unless the tiles sum per system (w_node; est_wnode_free, set by choose_tile_rows) and the tile's virials
+  const int64_t geo =
+      geo_tiled ? N * ((est_f_given ? 0 : 24) + (est_wnode_free ? 0 : 72)) + 72 * rows : Ne * (56 + 2 * fsz);
+  // the exact radial MLP's per-edge weights: per view of the tile's edges (TM_REX_VIEW), else graph-sized
+  // whatever the tiles (rex_need)
+  return arena_elems * fsz + tile_edges * (nY * fsz * (grads ? 2 : 1) + 56 + fsz) + geo +
+         (y_tiled ? 0 : Ne * nY * fsz * (grads ? 2 : 1)) +
+         (rex_view_on() ? rex_view_need(*this, Ne, tile_edges) : rex_need(*this, Ne)) + conv_loc_bytes(*this, tile_edges) +
+         h_aux_need + lr_need_new(N);  // (h_aux_need: 0 without the host offload; lr_need_new: 0 without polar ops)
+}
+
+// Regenerate once (TM_REGEN_ONCE, on by default round 2): after the keep, geometry and host-keep choices,
+// materialise a counts-only graph's edges for this call (5 bytes per edge: senders and packed image shifts) instead of
+// regenerating them in each of the four passes, when the plan as chosen, the edges, the next call's counts-only
+// neighbour search (model._COUNTS_SEARCH_BYTES_PER_ATOM, 300 bytes per atom, so compute() keeps the workspace beside
+// it) and a 3 GiB reserve fit in free device memory plus what the engine holds. Never with the host offload, a domain
+// halo or a graph of 2^31 edges or more (those are tested with regenerated tiles only).
+// Whether the edges of a counts-only graph fit materialised beside the plan with the current tile_keep (the estimate
+// of choose_regen_once, also used by choose_keep under TM_KEEP_REGEN): the plan, the edges (5 bytes each), the next
+// call's counts-only search (300 bytes per atom) and a 3 GiB reserve within room = free + held, and the conv's
+// per-edge dE/dH rows of the largest tile beside them under choose_ghbuf's 15% margin.
+bool CudaEngineImpl::regen_once_fits(int64_t N, int64_t Ne, bool grads, int64_t rows, double room, bool debug) {
+  const double plan_need = double(tiled_need(N, Ne, grads, rows));
+  const double edges = 5.0 * double(Ne) * 1.04;
+  const double need = plan_need + edges + 300.0 * double(N) + 3.0 * 1073741824.0;
+  // the conv's per-edge dE/dH rows of a whole tile (choose_ghbuf, decided later under its 15% margin) must still fit
+  // beside the materialised edges: the gH buffer in receiver blocks, or none, is slower than the regeneration saves
+  int64_t max_e = 0;  // edges of the largest tile
+  if (row_ptr_h.size() == size_t(N + 1))
+    for (int64_t n = 0; n < N; n += rows) max_e = std::max(max_e, row_ptr_h[size_t(std::min(N, n + rows))] - row_ptr_h[size_t(n)]);
+  const double gh = gh_mode != 0 && gh_cols > 0 ? double(max_e) * double(gh_cols) * sizeof(fp) : 0.0;
+  const bool gh_ok = gh == 0 || plan_need + gh <= 0.85 * (room - edges);
+  const bool on = need <= room && gh_ok;
+  if (debug)
+    fprintf(stderr, "regen once: plan %.2f + edges %.2f + next search %.2f + 3 GiB = %.2f GiB of %.2f GiB; whole-tile gh "
+            "rows %.2f GiB fit beside %d -> %s\n",
+            plan_need / 1073741824.0, edges / 1073741824.0, 300.0 * double(N) / 1073741824.0, need / 1073741824.0,
+            room / 1073741824.0, gh / 1073741824.0, int(gh_ok), on ? "materialise" : "regenerate per pass");
+  return on;
+}
+
+// regenerate once is possible at all this call (its mode, a tiled call with gradients, no host offload or halo, int32
+// edge ids; beyond them the tiles regenerate their edges)
+bool CudaEngineImpl::regen_once_possible(int64_t Ne, bool grads, int64_t rows) const {
+  return regen_once_mode != 0 && rows && grads && !h_offload && !halo.on && Ne < (int64_t(1) << 31);
+}
+
+bool CudaEngineImpl::choose_regen_once(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  if (regen_once_mode == 0 || !rows || !grads) return false;
+  if (regen_once_mode == 2) return true;
+  if (!regen_once_possible(Ne, grads, rows)) return false;  // (memory is short with the offload or a halo)
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("regen once", free_b);
+  return regen_once_fits(N, Ne, grads, rows, double(int64_t(free_b) + held), env_flag("TM_DEBUG"));
+}
+
+// Device keep (TM_TILE_DEV_KEEP, on by default round 2): the bytes of device memory the host keep's left-over
+// tiles may take (hk_select picks the tiles): free device memory plus what the engine holds, minus the plan as chosen,
+// the conv's per-edge dE/dH rows of the largest tile (choose_ghbuf decides them later and must still find their room),
+// the next call's counts-only neighbour search (300 bytes per atom) and a 3 GiB reserve. Called after
+// choose_regen_once, whose materialised edges are already allocated.
+int64_t CudaEngineImpl::choose_hk_dev(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  if (hk_dev_mode == 0 || !hk_plan || !rows || !grads || h_offload || halo.on) return 0;
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("device keep", free_b);
+  const double plan_need = double(tiled_need(N, Ne, grads, rows));
+  int64_t max_e = 0;  // edges of the largest tile
+  if (row_ptr_h.size() == size_t(N + 1))
+    for (int64_t n = 0; n < N; n += rows) max_e = std::max(max_e, row_ptr_h[size_t(std::min(N, n + rows))] - row_ptr_h[size_t(n)]);
+  const double gh = gh_mode != 0 && gh_cols > 0 ? double(max_e) * double(gh_cols) * sizeof(fp) : 0.0;
+  const double room = double(int64_t(free_b) + held);
+  const double budget = room - plan_need - gh - 300.0 * double(N) - 3.0 * 1073741824.0;
+  if (env_flag("TM_DEBUG"))
+    fprintf(stderr, "tile device keep: room %.2f GiB - plan %.2f - gh rows %.2f - next search %.2f - 3 GiB -> budget %.2f GiB\n",
+            room / 1073741824.0, plan_need / 1073741824.0, gh / 1073741824.0, 300.0 * double(N) / 1073741824.0,
+            budget / 1073741824.0);
+  return budget > 0 ? int64_t(budget) : 0;
+}
+
+bool CudaEngineImpl::choose_geo(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  if (!rows) return false;
+  if (geo_mode >= 0) return geo_mode == 0;
+  if (lazy_lists) return false;  // memory is short already
+  if (geo_key[0] == N && geo_key[1] == Ne && geo_key[2] == int64_t(grads) && geo_key[3] == rows &&
+      geo_key[4] == int64_t(checkpoint) && geo_key[5] == int64_t(tile_keep))
+    return geo_chosen;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("geo", free_b);
+  const double avail = 0.85 * double(int64_t(free_b) + held);
+  const bool off0 = geo_off;
+  geo_off = true;
+  const double need = double(tiled_need(N, Ne, grads, rows));
+  geo_off = off0;
+  geo_chosen = need <= avail;
+  if (env_flag("TM_DEBUG"))
+    fprintf(stderr, "tile geometry: graph-sized plan needs %.2f GiB of %.2f GiB -> %s\n", need / 1073741824.0,
+            avail / 1073741824.0, geo_chosen ? "graph-sized" : "per tile");
+  geo_key[0] = N;
+  geo_key[1] = Ne;
+  geo_key[2] = int64_t(grads);
+  geo_key[3] = rows;
+  geo_key[4] = int64_t(checkpoint);
+  geo_key[5] = int64_t(tile_keep);
+  return geo_chosen;
+}
+
+// Lazy tile sender lists: forced, or (automatic) when the plan with every tile's sender lists kept would
+// not fit with a 2 GiB reserve. The lists take 4 bytes per edge plus 12 per sender and tile (a sender appears
+// in about two tiles).
+bool CudaEngineImpl::choose_lazy(int64_t N, int64_t Ne, bool grads, int64_t rows, bool quiet) {
+  if (!rows || !grads) return false;
+  if (lazy_mode >= 0) return lazy_mode == 1;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held(quiet ? nullptr : "lazy", free_b);
+  const uint32_t keep0 = tile_keep;
+  tile_keep = 0;
+  const double need = double(tiled_need(N, Ne, grads, rows)) + 4.0 * double(Ne) + 24.0 * double(N);
+  tile_keep = keep0;
+  const double room = double(int64_t(free_b) + held) - double(int64_t(2) << 30);
+  if (env_flag("TM_DEBUG") && !quiet)
+    fprintf(stderr, "tile lists: plan with kept lists needs %.2f GiB of %.2f GiB -> %s\n", need / 1073741824.0,
+            room / 1073741824.0, need > room ? "built per tile" : "kept");
+  return need > room;
+}
+
+uint32_t CudaEngineImpl::choose_keep(int64_t N, int64_t Ne, bool grads, int64_t rows) {
+  if (!grads || !rows) return 0;
+  if (keep_mode >= 0) return keep_mode == 1 ? ~0u : 0u;
+  if (keep_key[0] == N && keep_key[1] == Ne && keep_key[2] == int64_t(grads) && keep_key[3] == rows &&
+      keep_key[4] == int64_t(checkpoint) && keep_key[5] == int64_t(regen_want && g.counts_only))
+    return keep_chosen;
+  auto bytes = [](const auto& b) { return int64_t(b.n * sizeof(*b.p)); };
+  const DValue& Yv = values[size_t(Y_id)];
+  size_t free_b = 0, total_b = 0;
+  CK(cudaMemGetInfo(&free_b, &total_b));
+  const int64_t held = room_held("keep", free_b);
+  // the dry-run estimate matches the real peak to about 0.1 GiB (MACE-OFF23 small, 5.18M atoms): a fixed reserve
+  // of 3 GiB or 5% instead of 15%, which made 5.18M atoms replay a layer that fitted
+  const double total_room = double(int64_t(free_b) + held);
+  const double avail = total_room - std::max(3.0 * 1073741824.0, 0.05 * total_room);
+  // every layer if that fits, else the most layers that fit (least memory among equals), else none.
+  // TM_KEEP_REGEN: when this call would regenerate a counts-only graph's edges in every pass, a mask
+  // that still leaves room to materialise them once (regen_once_fits, the estimate choose_regen_once applies after
+  // the host keep) wins over one with more kept layers that does not: at 2.16M atoms keeping both layers (62 GiB)
+  // pushed out the edges and the whole-tile gH rows, and the regeneration cost more than replaying layer 0 from the
+  // host keep saved (L-BFGS 4.90 -> 5.30 s per evaluation).
+  static const bool keep_regen = env_on("TM_KEEP_REGEN");
+  const bool weigh_regen = keep_regen && regen_want && g.counts_only && regen_once_mode == 1 &&
+                           regen_once_possible(Ne, grads, rows);
+  tile_keep = 0;
+  tiled_need(N, Ne, grads, rows);  // segment count
+  const int nseg = std::min<int>(int(tsegs.size()), 16);
+  keep_chosen = 0;
+  int best_bits = 0;
+  double best_need = 0;
+  bool best_regen = weigh_regen && regen_once_fits(N, Ne, grads, rows, total_room, false);  // (mask 0)
+  for (uint32_t m = 1; m < (1u << nseg); ++m) {
+    const int bits = __builtin_popcount(m);
+    if (!weigh_regen && bits < best_bits) continue;
+    tile_keep = m;
+    const double need = double(tiled_need(N, Ne, grads, rows));
+    if (need > avail) continue;
+    const bool regen = weigh_regen && regen_once_fits(N, Ne, grads, rows, total_room, false);
+    if ((regen && !best_regen) || (regen == best_regen && (bits > best_bits || (bits == best_bits && need < best_need)))) {
+      keep_chosen = m;
+      best_bits = bits;
+      best_need = need;
+      best_regen = regen;
+    }
+  }
+  if (env_flag("TM_DEBUG")) {
+    tile_keep = ~0u;
+    fprintf(stderr, "tile keep: keeping every layer needs %.2f GiB of %.2f GiB (free + held %.2f) -> mask %u%s\n",
+            double(tiled_need(N, Ne, grads, rows)) / 1073741824.0, avail / 1073741824.0, total_room / 1073741824.0,
+            keep_chosen, weigh_regen ? (best_regen ? " (regenerate-once fits)" : " (regenerate per pass)") : "");
+  }
+  tile_keep = 0;
+  keep_key[0] = N;
+  keep_key[1] = Ne;
+  keep_key[2] = int64_t(grads);
+  keep_key[3] = rows;
+  keep_key[4] = int64_t(checkpoint);
+  keep_key[5] = int64_t(regen_want && g.counts_only);
+  return keep_chosen;
+}
+
+}  // namespace turbomace
