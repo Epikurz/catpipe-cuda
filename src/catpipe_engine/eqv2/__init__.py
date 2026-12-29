@@ -1,4 +1,7 @@
-"""Frozen OC20 EquiformerV2 for CC fixed-cell CUDA workflows."""
+"""Frozen FAIR-Chem V1 EquiformerV2 for CC fixed-cell CUDA workflows."""
+import logging
+import os
+import subprocess
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +19,7 @@ class EqV2Engine(BatchedCalculator):
     optimize_catpipe = Engine.optimize_catpipe
 
     def __init__(self, model, *, device='cuda:0', batch_size=4, d3=False,
-                 d3_backend='auto', d3_damping='zero', d3_xc='pbe', skin=None):
+                 d3_backend='auto', d3_damping='zero', d3_xc='pbe', skin=None, eqv2_mode=None):
         self.device = self.solver_device = torch.device(device)
         if self.device.type!='cuda' or d3:
             raise ValueError('eqv2 requires CUDA and dispersion="none"')
@@ -24,21 +27,39 @@ class EqV2Engine(BatchedCalculator):
         if type(self.batch_size)!=int or self.batch_size<1:
             raise ValueError('Expected a positive batch size')
         self.model_path = Path(model).resolve()
+        from .checkpoint import unpack, packed_layout
+        mode = os.environ.get('EQV2_MODE', 'auto') if eqv2_mode is None else eqv2_mode
+        if mode not in ('auto', 'reference', 'packed'):
+            raise ValueError("EQV2_MODE must be auto, packed or reference")
+        attrs, weights, self.scale = unpack(torch.load(
+            self.model_path, map_location='cpu', weights_only=True))
         from .bootstrap import EquiformerV2
-        from .fast_attention import PackedAttention
-        from .graph_replay import Replay
-        cp = torch.load(self.model_path,map_location='cpu',weights_only=True)
-        net = EquiformerV2(**cp['config']['model_attributes'])
-        net.load_state_dict({k.replace('module.',''):v for k,v in cp['state_dict'].items()})
+        net = EquiformerV2(**attrs)
+        net.load_state_dict(weights, strict=True)
+        del weights
         self.model = net.requires_grad_(False).eval().to(self.device)
-        self.fast = PackedAttention(self.model)
-        self.replay = Replay(self.model)
-        self.scale = [(float(cp['normalizers'][key]['std']),float(cp['normalizers'][key]['mean']))
-                      for key in ('target','grad_target')]
+        self.architecture = (net.num_layers, tuple(net.lmax_list), tuple(net.mmax_list))
+        self.fast = self.replay = None
+        if mode != 'reference':
+            from .fast_attention import PackedAttention
+            from .graph_replay import Replay
+            try:
+                if not packed_layout(net):
+                    raise ValueError(f"Unsupported packed architecture {self.architecture}")
+                self.fast = PackedAttention(net)
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                if mode == 'packed':
+                    raise
+                logging.getLogger(__name__).warning(
+                    "EqV2 using FAIR-Chem CUDA reference execution: %s", exc)
+            else:
+                self.replay = Replay(net)
+        self.eqv2_mode = 'packed' if self.fast is not None else 'reference'
         self.last_optimization = []
 
     def clear_solver_cache(self):
-        self.replay.clear()
+        if self.replay is not None:
+            self.replay.clear()
 
     def _layout(self, numbers, cells, counts, pbc):
         if any(type(n)!=int or n<1 for n in counts):
@@ -84,7 +105,7 @@ class EqV2Engine(BatchedCalculator):
                                     torch.cat([r.forces for r in result]),None)
         data = layout.data
         data.pos = pos.float()
-        out = self.replay(data)
+        out = self.replay(data) if self.replay is not None else self.model(data)
         layout.rebuilds += 1
         (es,em),(fs,fm) = self.scale
         return TensorPrediction((out['energy'].flatten()*es+em).double().contiguous(),

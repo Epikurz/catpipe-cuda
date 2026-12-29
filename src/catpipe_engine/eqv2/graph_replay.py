@@ -11,11 +11,12 @@ from fairchem.core.models.equiformer_v2.wigner import _Jd, _z_rot_mat
 
 def _rotate(rot, mat, basis):
     # Use the exact FAIR-Chem real basis on device, avoiding per-step
-    # host copies of J and the unit vector. Build all five diagonal blocks.
+    # host copies of J and the unit vector. Build one diagonal block per degree.
     alpha,beta = o3.xyz_to_angles(mat[:,:,1].contiguous())
     r = o3.angles_to_matrix(alpha,beta,torch.zeros_like(alpha)).transpose(1,2) @ mat
     gamma = torch.atan2(r[:,0,2],r[:,0,0])
-    w = mat.new_zeros((len(mat),25,25))
+    size = len(basis)**2
+    w = mat.new_zeros((len(mat),size,size))
     for l,j in enumerate(basis):
         sl = slice(l*l,(l+1)**2)
         w[:,sl,sl] = (_z_rot_mat(alpha,l) @ j @ _z_rot_mat(beta,l) @ j
@@ -47,11 +48,11 @@ def _inputs(model, graph, mat, basis):
 
 
 class Replay:
-    """Use with a frozen PackedAttention model. Retains only one shape."""
+    """Use with a frozen packed model. Retains only one shape."""
     def __init__(self, model):
         self.model = model
         self.dense = os.environ.get("EQV2_DENSE","1")=="1"
-        self.basis = [x.to(next(model.parameters())) for x in _Jd[:5]]
+        self.basis = [x.to(next(model.parameters())) for x in _Jd[:model.lmax_list[0]+1]]
         self.key = None
         self.plan = None
         self.hits = self.captures = 0

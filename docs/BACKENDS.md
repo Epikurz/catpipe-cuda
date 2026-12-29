@@ -87,11 +87,39 @@ d3_damping = "zero"
 
 <a id="eqv2"></a>
 
-## Experimental EquiformerV2 OC20 31M
+## EquiformerV2 CUDA inference (FAIR-Chem V1)
 
-Use the explicit TOML configuration below with a trusted FAIR-Chem
-eq2_31M_ec4_allmd.pt checkpoint. The generic .pt suffix remains ambiguous
-and does not activate this backend automatically.
+Use an explicit `backend = "eqv2"` and a trusted legacy single-head checkpoint.
+A generic .pt file does not identify a model. The loader requires
+`config.model_attributes`, a matching state dictionary, periodic on-the-fly
+graphs, direct forces and separate scalar target and force normalizers.
+Hydra checkpoints, UMA and other model families are outside this interface.
+
+| Tested model | Layers | L/M | Official weights |
+|---|---:|---:|---|
+| OC20 All+MD 31M | 8 | 4/2 | [31M](https://dl.fbaipublicfiles.com/opencatalystproject/models/2023_06/oc20/s2ef/eq2_31M_ec4_allmd.pt) |
+| OC20 2M 83M | 12 | 6/2 | [83M](https://dl.fbaipublicfiles.com/opencatalystproject/models/2023_06/oc20/s2ef/eq2_83M_2M.pt) |
+| OC20 All+MD 153M | 20 | 6/3 | [153M](https://dl.fbaipublicfiles.com/opencatalystproject/models/2023_06/oc20/s2ef/eq2_153M_ec4_allmd.pt) |
+| OC22 121M | 18 | 6/2 | [121M](https://dl.fbaipublicfiles.com/opencatalystproject/models/2023_10/oc22/s2ef/eq2_121M_e4_f100_oc22_s2ef.pt) |
+
+The default `EQV2_MODE=auto` selects kernels by harmonic layout, projection
+sizes, activation and grid, independent of the checkpoint filename or layer
+count. The packed kernels expect 128 sphere channels, eight heads and an
+18×18 grid. Other compatible V1 architectures and unavailable CUDA compilers
+trigger a warning and fall back to FAIR-Chem PyTorch on the GPU. Invalid
+weights and numerical failures propagate. Set `EQV2_MODE=packed` to require
+the optimized path or `EQV2_MODE=reference` for unmodified FAIR-Chem inference.
+The Python equivalent is `create_engine(path, backend="eqv2", eqv2_mode="auto")`.
+Inspect `engine.eqv2_mode` and `engine.architecture` after loading.
+
+Run the optional parity test in the overlay environment described below.
+It compares two-frame batches on perturbed Cu slabs before and after graph replay.
+Separate checkpoint paths with colons on Linux. Larger models may need a smaller
+batch size, especially for frequency calculations.
+
+```bash
+EQV2_TEST_MODELS=/path/to/31.pt:/path/to/153.pt python -m pytest -q tests/test_eqv2.py
+```
 
 ```toml
 [calculator]
@@ -119,7 +147,9 @@ The FP32 adapter supports fixed cells, direct forces, LBFGS, CI-NEB, Dimer,
 finite differences and reaction campaigns. Stress is unavailable. Use uniform
 periodic axes within a batch, one calculator per process and no additional
 D3. The CUDA graph is shape-specific. The batch limit also applies to internal
-image and displacement batches. Predictions are in the OC20 energy convention.
+image and displacement batches. OC20 and OC22 have different energy conventions.
+The OC22 reference terms are applied by FAIR-Chem according to checkpoint
+flags. Do not compare absolute energies across checkpoints.
 Compare barriers within one composition and cell. For exploratory searches
 set search.energy_filter to "off" unless the separate slab and species energy
 references have been validated. Inspect imaginary modes and connectivity

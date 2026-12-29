@@ -1,12 +1,19 @@
-// Inference only: real spherical harmonics with L<=4, |m|<=2.
+// Inference only. Each compiled library specializes one harmonic layout.
 // The two grid maps each factor into [latitude, coefficient] and
 // [longitude, signed order]. Keep all intermediate samples in registers.
 #include <cuda_runtime.h>
 
 namespace {
-constexpr int K = 19, N = 18, M = 5, W = N * (K + M);
+constexpr int L = EQ_LMAX, A = EQ_MMAX, N = 18;
+static_assert((L==4 && A==2) || (L==6 && (A==2 || A==3)));
+constexpr int H = (L+1)*(L+1), K = H-(L-A)*(L-A+1);
+static_assert(K == EQ_COEFFICIENTS, "Python and CUDA layouts disagree");
+constexpr int M = 2*A+1, W = N*(K+M);
 __device__ constexpr int order(int i) {
-    return i == 0 ? 2 : i <= 3 ? i : (i - 4) % M;
+    // Reduced l-major layout: signed orders clipped to [-A, A].
+    if (i>=A*A) return (i-A*A)%M;
+    int l = i==0 ? 0 : i<4 ? 1 : 2;
+    return i-l*(l+1)+A;
 }
 __device__ __forceinline__ float silu(float x) {
     return x / (1.0f + __expf(-x));

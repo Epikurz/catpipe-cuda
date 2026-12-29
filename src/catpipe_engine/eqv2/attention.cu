@@ -1,25 +1,42 @@
-// OC20 31M, L=4 and |m|<=2. Group by signed m to feed GEMMs directly.
+// Group by signed m to feed GEMMs directly.
 #include "s2_fused.cu"
 #include <cuda_fp16.h>
 
 namespace {
+constexpr int R = (K+L+1)/2; // independent radial channels
+constexpr int Z = (L+1)*64+576;
+__device__ constexpr int group(int i) {
+    return i<L+1 ? 0 : i<3*L+1 ? L+1 : i<5*L-1 ? 3*L+1 : 5*L-1;
+}
+__device__ constexpr int magnitude(int i) {
+    return i<L+1 ? 0 : i<3*L+1 ? 1 : i<5*L-1 ? 2 : 3;
+}
 __device__ constexpr int degree(int i) {
-    return i < 5 ? i : i < 13 ? 1+(i-5)%4 : 2+(i-13)%3;
+    int m=magnitude(i);
+    return m+(i-group(i))%(L+1-m);
 }
 __device__ constexpr int harmonic(int i) {
-    int l = degree(i);
-    return l*(l+1)+(i<5 ? 0 : i<9 ? 1 : i<13 ? -1 : i<16 ? 2 : -2);
+    int l=degree(i), m=magnitude(i);
+    return l*(l+1)+(i-group(i)<L+1-m ? m : -m);
 }
 __device__ constexpr int radial(int i) {
-    return i<5 ? i : i<13 ? 5+(i-5)%4 : 9+(i-13)%3;
-}
-__device__ constexpr int group(int i) {
-    return i<5 ? 0 : i<13 ? 5 : 13;
+    int m=magnitude(i);
+    return m*(L+1)-m*(m-1)/2+degree(i)-m;
 }
 __device__ constexpr int span(int i) {
-    return i<5 ? 5 : i<13 ? 8 : 6;
+    return i<L+1 ? L+1 : 2*(L+1-magnitude(i));
 }
-// Outputs three matrices in a single allocation: [E,5*C], [E,8*C], [E,6*C].
+__device__ constexpr int reduced(int i) {
+    int d=degree(i)-A;
+    return harmonic(i)-(d>0 ? d*d : 0);
+}
+template<int C>
+__device__ __forceinline__ float read_group(const float *a0,const float *a1,
+        const float *a2,const float *a3,int i,int e,int c) {
+    if (i<L+1) return a0[e*(C==64 ? Z : (L+1)*128)+(C==64 ? 576 : 0)+i*C+c];
+    const float *p=magnitude(i)==1 ? a1 : magnitude(i)==2 ? a2 : a3;
+    return p[(e*span(i)+i-group(i))*C+c];
+}
 __device__ __forceinline__ int offset(int i,int e,int edges,int c) {
     return (edges*group(i)+e*span(i)+i-group(i))*c;
 }
@@ -29,25 +46,25 @@ __global__ void gather_rotate(const float *x,const long long *src,const long lon
                               const float *w,const float *rad,T *out,int edges) {
     int e=blockIdx.x, c=threadIdx.x;
     int node=c<128 ? src[e] : dst[e];
-    x += node*3200 + c%128;
-    w += e*625;
-    float v[25];
+    x += node*(H*128) + c%128;
+    w += e*(H*H);
+    float v[H];
     #pragma unroll
-    for (int j=0;j<25;++j) v[j]=x[j*128];
+    for (int j=0;j<H;++j) v[j]=x[j*128];
     #pragma unroll
-    for (int i=0;i<19;++i) {
+    for (int i=0;i<K;++i) {
         int l=degree(i);
         float y=0;
         #pragma unroll
-        for (int j=0;j<9;++j)
-            if(j<=2*l) y+=v[l*l+j]*w[harmonic(i)*25+l*l+j];
-        out[offset(i,e,edges,256)+c]=y*rad[(e*12+radial(i))*256+c];
+        for (int j=0;j<2*L+1;++j)
+            if(j<=2*l) y+=v[l*l+j]*w[harmonic(i)*H+l*l+j];
+        out[offset(i,e,edges,256)+c]=y*rad[(e*R+radial(i))*256+c];
     }
 }
 
 // Keep both SO(2) convolutions in m order through the spherical activation.
 template<class T>
-__global__ void packed_s2(const float *a0,const float *a1,const float *a2,
+__global__ void packed_s2(const float *a0,const float *a1,const float *a2,const float *a3,
                           const float *weights,T *out,int edges) {
     __shared__ float w[2*W];
     for(int i=threadIdx.x;i<2*W;i+=blockDim.x) w[i]=weights[i];
@@ -57,38 +74,34 @@ __global__ void packed_s2(const float *a0,const float *a1,const float *a2,
     float input[K], sum[K]={};
     #pragma unroll
     for(int i=0;i<K;++i) {
-        int j=harmonic(i)-(degree(i)==3 ? 1 : degree(i)==4 ? 4 : 0);
-        input[j]= i<5 ? a0[e*896+576+i*64+c] :
-                  i<13 ? a1[e*512+(i-5)*64+c] : a2[e*384+(i-13)*64+c];
+        input[reduced(i)]=read_group<64>(a0,a1,a2,a3,i,e,c);
     }
     activate(w,input,sum);
-    out[e*320+c]=silu(a0[e*896+512+c]);
+    out[e*(L+1)*64+c]=silu(a0[e*Z+512+c]);
     #pragma unroll
     for(int i=1;i<K;++i) {
-        int j=harmonic(i)-(degree(i)==3 ? 1 : degree(i)==4 ? 4 : 0);
-        out[offset(i,e,edges,64)+c]=sum[j];
+        out[offset(i,e,edges,64)+c]=sum[reduced(i)];
     }
 }
 
-__global__ void reduce_rotate(const float *a0,const float *a1,const float *a2,
+__global__ void reduce_rotate(const float *a0,const float *a1,const float *a2,const float *a3,
                               const float *alpha,const float *w,const long long *dst,
                               float *nodes) {
     int e=blockIdx.x,c=threadIdx.x;
-    nodes += dst[e]*3200+c;
+    nodes += dst[e]*(H*128)+c;
     float weight=alpha[e*8+c/16], v[K];
-    w+=e*625;
+    w+=e*(H*H);
     #pragma unroll
     for(int i=0;i<K;++i)
-        v[i]=weight*(i<5 ? a0[e*640+i*128+c] :
-                     i<13 ? a1[e*1024+(i-5)*128+c] : a2[e*768+(i-13)*128+c]);
+        v[i]=weight*read_group<128>(a0,a1,a2,a3,i,e,c);
     #pragma unroll
-    for(int j=0;j<25;++j) {
-        int l=j<1 ? 0 : j<4 ? 1 : j<9 ? 2 : j<16 ? 3 : 4;
-        float scale=l==3 ? 1.1832159566f : l==4 ? 1.3416407865f : 1.f;
+    for(int j=0;j<H;++j) {
+        int l=j<1 ? 0 : j<4 ? 1 : j<9 ? 2 : j<16 ? 3 : j<25 ? 4 : j<36 ? 5 : 6;
+        float scale=l>A ? sqrtf(float(2*l+1)/M) : 1.f;
         float y=0;
         #pragma unroll
         for(int i=0;i<K;++i)
-            if(degree(i)==l) y+=v[i]*(w[harmonic(i)*25+j]*scale);
+            if(degree(i)==l) y+=v[i]*(w[harmonic(i)*H+j]*scale);
         atomicAdd(nodes+j*128,y);
     }
 }
@@ -98,14 +111,14 @@ extern "C" int eq_in(const float*x,const long long*src,const long long*dst,const
     gather_rotate<<<e,256,0,s>>>(x,src,dst,w,r,out,e);
     return cudaGetLastError();
 }
-extern "C" int eq_act(const float*a,const float*b,const float*c,const float*w,
+extern "C" int eq_act(const float*a,const float*b,const float*c,const float*d,const float*w,
                       float*out,int e,cudaStream_t s) {
-    packed_s2<<<(e+1)/2,128,0,s>>>(a,b,c,w,out,e);
+    packed_s2<<<(e+1)/2,128,0,s>>>(a,b,c,d,w,out,e);
     return cudaGetLastError();
 }
-extern "C" int eq_out(const float*a,const float*b,const float*c,const float*alpha,
+extern "C" int eq_out(const float*a,const float*b,const float*c,const float*d,const float*alpha,
                       const float*w,const long long*dst,float*out,int e,cudaStream_t s) {
-    reduce_rotate<<<e,128,0,s>>>(a,b,c,alpha,w,dst,out);
+    reduce_rotate<<<e,128,0,s>>>(a,b,c,d,alpha,w,dst,out);
     return cudaGetLastError();
 }
 extern "C" int eq_in16(const float*x,const long long*src,const long long*dst,const float*w,
@@ -113,8 +126,8 @@ extern "C" int eq_in16(const float*x,const long long*src,const long long*dst,con
     gather_rotate<<<e,256,0,s>>>(x,src,dst,w,r,out,e);
     return cudaGetLastError();
 }
-extern "C" int eq_act16(const float*a,const float*b,const float*c,const float*w,
+extern "C" int eq_act16(const float*a,const float*b,const float*c,const float*d,const float*w,
                       __half*out,int e,cudaStream_t s) {
-    packed_s2<<<(e+1)/2,128,0,s>>>(a,b,c,w,out,e);
+    packed_s2<<<(e+1)/2,128,0,s>>>(a,b,c,d,w,out,e);
     return cudaGetLastError();
 }
