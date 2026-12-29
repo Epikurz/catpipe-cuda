@@ -56,7 +56,7 @@ def execute(p, stage, resume):
         raise FileExistsError(f"{p.output} already exists, use resume or choose new output")
     batch = p.batch_size
     engine = project.campaign_engine(p, stage)
-    if batch == "auto" and p.backend == "hpnn":
+    if batch == "auto" and p.backend in ("hpnn", "hpnn2"):
         from catpipe_engine.frequency import _auto_batch
         engine.batch_size = _auto_batch(engine, p.atoms, 8)
     return run_network(engine, p.slab, p.output, p.plan, stage=stage, resume=resume)

@@ -1,8 +1,16 @@
 # CatPipe CUDA
 
-**Huabo Zhao** · 0.8.0 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+**Huabo Zhao** · 0.8.1 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
 CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 TurboMACE 可通过命令行、编号菜单或本地图形工作台使用。v0.8.0 新增实验性 [EquiformerV2 后端](docs/BACKENDS.md#eqv2)，通过 TOML 和 Python API 启用。
+
+## 0.8.1
+
+- [OC20NEB 吸附物库](docs/OC20_ADS.md) 新增 25 个片段，H–H 键识别上限调整为 0.80 Å。
+
+- 修复斜晶胞 ARC 回读时第三个晶格矢量的计算，保留倾斜真空方向及原子分数坐标。若旧结果受影响，请在新目录重新生成端点并搜索。
+- [HPNN2](docs/HPNN2.md) 支持兼容的 .pth 模型使用 CUDA 径向样条插值。默认后端仍为 hpnn。
+- [原子与基团转移](docs/GROUP_TRANSFER.md) 增加 C、OH、NH、NH2、CH3 和 CHO 的转移映射与验证。
 
 ## 计算流程
 
@@ -65,5 +73,3 @@ CatPipe CUDA 原创部分采用 [Apache License 2.0](LICENSE)。内置 TurboMACE
 ## 0.7.1
 
 TurboMACE 解离终态筛选支持[单帧异常隔离和原子塌缩检测](docs/FS_GUARD.md)。
-
-[OC20NEB 吸附物库说明](docs/OC20_ADS.md)列出新增的 25 个片段、来源及 CC BY 4.0 署名信息。

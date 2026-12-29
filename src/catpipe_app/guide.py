@@ -33,6 +33,7 @@ overlap_pairing 默认为 true。并行反应数大于 1 且关闭 batch_fs 时�
     ("显卡、批量与色散", "device batch_size dispersion backend d3_backend d3_damping", """04 → [calculator]
 device = "cuda:0"   使用第一张可见 GPU，编号受 CUDA_VISIBLE_DEVICES 影响。
 batch_size = 8   每批结构数。可填正整数或 auto，手写 TOML 用 "auto"。
+22 → 09 可为兼容的 .pth 选择 hpnn2（CUDA FP32 样条插值）。auto 仍使用 hpnn。切换后端请使用新输出目录。
 HPNN 的 auto 在启动时估算 1–8。TurboMACE 的 auto 由弛豫器按可用显存调度。
 d3_backend = "auto" 默认在 CUDA 使用 CC-D3。内置推理版只提供 CC-D3，需设置 CATPIPE_D3_TABLE。
 d3_damping = "zero" 或 "bj"，默认使用 PBE 零阻尼。

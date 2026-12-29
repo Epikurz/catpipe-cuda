@@ -202,6 +202,7 @@ def _search(engine, run, root, config, max_pairs, ts_options, save_details, emit
     from .pair_archive import save_queue
     report["pair_archive"] = save_queue(
         root, pairs[:max_pairs], {k: v for k, v in ts_options.items() if k != "_known_saddles"},
+        backend=getattr(engine, "backend", None),
         d3=getattr(engine, "dispersion", None) is not None,
         d3_damping=getattr(getattr(engine, "dispersion", None), "damping", None))
     wide = target>1 or minimum>1

@@ -7,7 +7,7 @@ from time import perf_counter
 import numpy as np
 
 from .constraints import add_constraint_args, constraint_args
-from .backends import cli_engine, add_d3_backend
+from .backends import BACKENDS, cli_engine, add_d3_backend
 from .motion import METHODS
 from .freq_cli import save_result
 
@@ -20,7 +20,7 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("mode", type=Path, help="Cartesian MODECAR, one xyz row per atom")
     parser.add_argument("output", type=Path, help="new directory")
-    parser.add_argument("--calculator-backend", dest="backend", choices=("auto", "hpnn", "turbomace", "eqv2"), default="auto")
+    parser.add_argument("--calculator-backend", dest="backend", choices=BACKENDS, default="auto")
     parser.add_argument("--d3-xc", default="pbe")
     parser.add_argument("--d3-damping", choices=("zero", "bj"), default="zero")
     add_d3_backend(parser)

@@ -253,6 +253,7 @@ def relax_candidate(req, hit, draft):
         return None
     result = sketch.optimize(dict(frame=sketch.load(req), selected=[i-1 for i in hit["indices"]],
                                   model=str(model), device=device, d3=d3, fraction=fraction,
+                                  backend="hpnn2" if calc.get("backend") == "hpnn2" else "hpnn",
                                   fmax=fmax, steps=steps, confirm=True))
     print(f'  {result["steps"]} 步  E={result["energy"]:.6f} eV  Fmax={result["fmax"]:.5f} eV/Å')
     if not result["accepted"]:

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .constraints import add_constraint_args, constraint_args
-from .engine import Engine
+from .backends import HPNN_BACKENDS, create_engine
 from .free_energy import wham, joint_wham, metad_surface
 
 
@@ -108,6 +108,7 @@ def main():
     common.add_argument("input", type=Path)
     common.add_argument("output", type=Path)
     common.add_argument("--device", default="cuda:0")
+    common.add_argument("--calculator-backend", choices=HPNN_BACKENDS, default="hpnn")
     common.add_argument("--d3", action="store_true")
     common.add_argument("--format")
     common.add_argument("--index", type=int, default=0)
@@ -169,6 +170,7 @@ def main():
         args.anchor = args.anchor[0]
     if args.track_bonds is None:
         del args.track_bonds
+    calculator_backend = vars(args).pop("calculator_backend")
     opts = vars(args).copy()
     for key in ("model","input","output","format","index","device","d3","initial"):
         opts.pop(key)
@@ -198,8 +200,11 @@ def main():
         opts["initial"] = np.load(args.initial,allow_pickle=False)
     fmt = args.format or ("dmol-arc" if args.input.suffix.lower() in (".arc",".dmol-arc") else None)
     atoms = read(args.input,index=args.index,format=fmt)
-    engine = Engine(args.model,device=args.device,d3=args.d3)
+
+    engine = create_engine(args.model, backend=calculator_backend, device=args.device, d3=args.d3)
     meta = {k:str(v.resolve()) if isinstance(v,Path) else v for k,v in vars(args).items()}
+    if calculator_backend == "hpnn2":
+        meta["calculator_backend"] = calculator_backend
     meta["model_sha256"] = hashlib.sha256(args.model.read_bytes()).hexdigest()
     if adaptive:
         opts.pop("method")

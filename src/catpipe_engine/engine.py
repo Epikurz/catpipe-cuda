@@ -68,7 +68,7 @@ class BatchedCalculator:
         return torch.cuda.Stream(device=self.solver_device)
 
     def transfer(self, slab, directory, *, donor, acceptor, element, **options):
-        """Enumerate and match H or O transfer between two adsorbates."""
+        """Enumerate and match atom or group transfer between two adsorbates."""
         from .transfer import transfer
         return transfer(self, slab, directory, donor=donor, acceptor=acceptor, element=element, **options)
 

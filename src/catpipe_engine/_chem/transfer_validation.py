@@ -152,13 +152,21 @@ def classify_oxygen_direction(atoms, vectors, metadata, settings):
         raise ValueError("invalid O transfer active atom indices")
     if not metadata["centers"]:
         raise ValueError("no O transfer reaction centers")
+    from ..transfer_groups import GROUPS
     for center in metadata["centers"]:
         indices = [center[k] for k in ("x", "donor", "acceptor")]
         if len(set(indices)) != 3 or any(i not in active for i in indices):
             raise ValueError("O transfer center must contain three distinct active atoms")
-        if atoms[center["x"]].symbol != "O":
-            raise ValueError("O transfer center x must identify oxygen")
+        if atoms[center["x"]].symbol != GROUPS[metadata.get("X","O")][0]:
+            raise ValueError("Transfer center does not match the attachment atom")
     evidence = {"quality": "rejected", "centers": []}
+    moved = metadata.get("transferred_atoms", [])
+    if len(moved) > 1:
+        root = metadata["centers"][0]["x"]
+        internal = {tuple(sorted((root,i))) for i in moved if i != root}
+        if _bonds(atoms, moved, settings["o_transfer_bond_factor"]) != internal:
+            evidence["reason"] = "fragment_connectivity_changed"
+            return "rejected", evidence
     norm = np.linalg.norm(vectors[metadata["active_atoms"]])
     if norm <= 1e-12:
         evidence["reason"] = "zero_active_mode"

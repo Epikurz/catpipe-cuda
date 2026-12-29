@@ -26,9 +26,13 @@ def signature(engine, slab, plan):
     d3 = getattr(engine, "dispersion", None)
     if plan.get("with_D3", True) != (d3 is not None):
         raise ValueError("with_D3 differs from the resident Engine")
-    return dict(schema=2, plan=plan, model=digest(engine.model_path), slab=digest(slab),
-                ads=digest(ADS), graph=digest(GRAPH),
-                dispersion=[d3.xc, d3.damping, d3.backend] if d3 is not None else None)
+    stamp = dict(schema=2, plan=plan, model=digest(engine.model_path), slab=digest(slab),
+                 ads=digest(ADS), graph=digest(GRAPH),
+                 dispersion=[d3.xc, d3.damping, d3.backend] if d3 is not None else None)
+    # Preserve the exact signature of existing campaigns, including old HPNN runs.
+    if getattr(engine, "backend", None) == "hpnn2":
+        stamp["backend"] = "hpnn2"
+    return stamp
 
 
 def read(path):

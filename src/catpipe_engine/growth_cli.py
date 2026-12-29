@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 
 from .constraints import add_constraint_args, constraint_args
-from .engine import Engine
+from .backends import HPNN_BACKENDS, create_engine
 
 
 def save_result(result, atoms, folder, metadata, bond=None):
@@ -54,6 +54,7 @@ def main():
     parser.add_argument("--format")
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--calculator-backend", choices=HPNN_BACKENDS, default="hpnn")
     parser.add_argument("--d3", action="store_true")
     parser.add_argument("--bond", nargs=2, type=int, help="monitor two zero-based atoms")
     parser.add_argument("--backend", choices=["reference", "cuda"], default="cuda")
@@ -80,7 +81,9 @@ def main():
     if args.bond is not None and (min(args.bond)<0 or max(args.bond)>=len(atoms)
                                   or args.bond[0]==args.bond[1]):
         parser.error("Invalid bond indices")
-    engine = Engine(args.model, device=args.device, d3=args.d3)
+
+    calculator_backend = vars(args).pop("calculator_backend")
+    engine = create_engine(args.model, backend=calculator_backend, device=args.device, d3=args.d3)
     opts = vars(args).copy()
     for key in ("model","input","output","format","index","device","d3","bond"):
         opts.pop(key)
@@ -89,6 +92,7 @@ def main():
     result = engine.slow_growth(atoms, **opts)
     meta = dict(seconds=perf_counter()-start, model_sha256=hashlib.sha256(args.model.read_bytes()).hexdigest(),
                 arguments={k: str(v.resolve()) if isinstance(v,Path) else v for k,v in vars(args).items()})
+    meta["calculator_backend"] = calculator_backend
     info = save_result(result, atoms, args.output, meta, args.bond)
     print(json.dumps(info, indent=2))
 

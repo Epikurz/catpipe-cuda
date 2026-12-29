@@ -1,8 +1,10 @@
-# 0.8.0 计算后端
+# 0.8.1 计算后端
 
 [EquiformerV2 安装与配置](#eqv2)
 
 ## HPNN 和 TurboMACE
+
+兼容的 .pth 模型可显式选择 [HPNN2](HPNN2.md) 启用 CUDA 径向样条插值。原版 HPNN 仍为默认选择。
 原生 D3 的外部参数配置见[安装说明](../INSTALL.md)。
 
 

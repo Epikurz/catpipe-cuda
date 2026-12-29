@@ -1,7 +1,8 @@
 """Select a resident calculator without loading the native core at startup."""
 from pathlib import Path
 
-BACKENDS = ("auto", "hpnn", "turbomace", "eqv2")
+HPNN_BACKENDS = ("hpnn", "hpnn2")
+BACKENDS = ("auto", *HPNN_BACKENDS, "turbomace", "eqv2")
 
 
 def resolve_backend(model, backend="auto"):
@@ -14,6 +15,10 @@ def resolve_backend(model, backend="auto"):
         return backend
     if suffix == ".model":
         raise ValueError("Convert a trusted MACE checkpoint first: turbomace-export input.model -o input.tmace")
+    if backend == "hpnn2":
+        if suffix != ".pth":
+            raise ValueError("hpnn2 requires a compatible .pth model")
+        return backend
     detected = "turbomace" if suffix == ".tmace" else "hpnn"
     if backend not in ("auto", detected):
         raise ValueError(f"Model {model} does not match backend {backend}; use .tmace for TurboMACE")
@@ -35,13 +40,15 @@ def create_engine(model, *, backend="auto", device="cuda:0", batch_size=8, d3=Fa
     if kind == "eqv2":
         from .eqv2 import EqV2Engine
         return EqV2Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
-    if kind == "hpnn":
+    if kind in HPNN_BACKENDS:
         if options.get("d3_backend") == "auto":
             options.pop("d3_backend")
         if options.get("d3_backend") == "turbomace":
             raise ValueError("Use CC-D3 fast or reference in this distribution")
         from .engine import Engine
-        return Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
+        from .hpnn2 import HPNN2Engine
+        cls = HPNN2Engine if kind == "hpnn2" else Engine
+        return cls(model, device=device, batch_size=batch_size, d3=d3, **options)
     from .turbo import TurboEngine
     return TurboEngine(model, device=device, batch_size=batch_size, d3=d3, **options)
 
@@ -53,7 +60,7 @@ def add_d3_backend(parser):
 def add_backend_args(parser):
     add_d3_backend(parser)
     parser.add_argument("--backend", choices=BACKENDS, default="auto",
-                        help="auto selects TurboMACE for .tmace and HPNN otherwise. Select eqv2 explicitly for OC20 31M .pt")
+                        help="auto selects hpnn for .pth and turbomace for .tmace. Select hpnn2 for CUDA spline or eqv2 for OC20 .pt")
 
 
 def cli_engine(args, parser, *, search=False):
@@ -71,7 +78,7 @@ def cli_engine(args, parser, *, search=False):
                 parser.error("HPNN tuning flags are not supported for this backend")
             options = {k: v for k, v in options.items() if k in ("skin", "d3_xc", "d3_damping", "d3_backend")}
         size = getattr(args, "batch_size", 8)
-        if search and kind == "hpnn" and size == "auto":
+        if search and kind in HPNN_BACKENDS and size == "auto":
             size = 8
         return create_engine(args.model, backend=kind, device=args.device,
                              batch_size=size, d3=args.d3, **options)

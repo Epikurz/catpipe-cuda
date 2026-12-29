@@ -864,7 +864,18 @@ class struct(object):
     def delaunaysites(self, alpha=0.45, filt=False, mask=((0, 1.0), (0, 1.0)),
                       *, periodic_fallback=False):
         """Return fractional adsorption sites from the exposed surface atoms."""
-        surfaceatoms = self.getsurface(alpha)
+        try:
+            surfaceatoms = self.getsurface(alpha)
+        except IndexError as exc:
+            # trimesh can fail while repairing an empty alpha mesh on open slabs.
+            if not periodic_fallback or "too many indices" not in str(exc):
+                raise
+            surfaceatoms = []
+        if periodic_fallback and not surfaceatoms:
+            # Keep the uppermost 1.5 Angstrom as seeds for the periodic triangulation.
+            heights = [self.tran2c(row)[2] for row in self.all]
+            top = max(heights)
+            surfaceatoms = [row for row,z in zip(self.all,heights) if z >= top - 1.5]
 
         extsurf = self.extent_surface(surfaceatoms)
 

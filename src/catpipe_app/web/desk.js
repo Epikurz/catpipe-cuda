@@ -127,6 +127,7 @@ async function openDraft(spec,force=false) {
   for(const key of ['slab','model','config']) forms[key].value=d[key];
   resetCatalog();
   forms.jobModel.value=d.model;forms.jobDevice.value=d.data.calculator?.device||'cuda:0';forms.jobD3.checked=d.d3;forms.jobDamping.value=d.data.calculator?.d3_damping||'zero';
+  forms.jobBackend.value=d.data.calculator?.backend||'auto';
   forms.jobD3Backend.value=d.data.calculator?.d3_backend||'auto';
   forms.lines.value=forms.extra.value=forms.out.value='';
   $('preview').textContent='';
@@ -338,6 +339,7 @@ function standalone() {
   const select=field(g,'jobTool','计算类型',Object.entries(meta.toolbox).map(([key,t])=>[key,t.title+' · '+key]));
   field(g,'jobDevice','设备','text','cuda:0');
   field(g,'jobD3','启用 DFT-D3','check',true);
+  field(g,'jobBackend','计算后端',['auto','hpnn','hpnn2','turbomace','eqv2'],'auto');
   field(g,'jobD3Backend','D3 实现',['auto','fast','reference'],'auto');
   field(g,'jobDamping','D3 阻尼',['zero','bj'],'zero');
   field(g,'jobModel','可信模型 · .pth / .tmace','file');
@@ -361,13 +363,14 @@ function standalone() {
   button(row,'使用项目当前设置',()=>{
     forms.jobModel.value=value('model');
     forms.jobDevice.value=value('calculator.device')||'cuda:0';
+    forms.jobBackend.value=value('calculator.backend')||'auto';
     forms.jobD3Backend.value=value('calculator.d3_backend')||'auto';
     forms.jobDamping.value=value('calculator.d3_damping')||'zero';
     forms.jobD3.checked=value('calculator.dispersion')?value('calculator.dispersion')==='d3':source.snapshot.inherited_d3;
   });
   button(row,'运行独立计算',()=>{
     const tool=value('jobTool'), spec=meta.toolbox[tool];
-    const r={tool,input:value('jobInput'),model:value('jobModel'),device:value('jobDevice'),
+    const r={tool,backend:value('jobBackend'),input:value('jobInput'),model:value('jobModel'),device:value('jobDevice'),
       out:value('jobOut'),options:value('jobOptions'),d3:value('jobD3'),d3_backend:value('jobD3Backend'),d3_damping:value('jobDamping')};
     for(const [key] of spec.extra) r[key]=value('job-'+key);
     return run('tool-run',r,['请确认模型可信并启动 '+spec.title,r.model,r.input,'输出 '+r.out,

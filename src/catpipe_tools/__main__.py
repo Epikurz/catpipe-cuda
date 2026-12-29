@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from . import library
+from catpipe_engine.transfer_groups import GROUPS
 from .plans import SECTIONS, enumerate_plan, split, write_json
 from .reactions import load_ads_graph
 
@@ -47,7 +48,7 @@ def main(argv=None):
     gen.add_argument("--ads-graph",type=Path,default=library.active/"ads_graph.json")
     gen.add_argument("--species",nargs="+")
     gen.add_argument("--types",nargs="+",choices=SECTIONS[:3],default=["dissociate","transfer","diffuse"])
-    gen.add_argument("--elements",nargs="+",choices=["H","O"],default=["H","O"])
+    gen.add_argument("--elements",nargs="+",choices=list(GROUPS),default=["H","O"])
     gen.add_argument("--both-directions",action="store_true")
     gen.add_argument("--include-mappings",action="store_true")
     gen.add_argument("--template",type=Path,help="inherit non-reaction settings")

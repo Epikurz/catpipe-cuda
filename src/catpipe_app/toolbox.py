@@ -53,6 +53,11 @@ def arguments(r):
     if not re.fullmatch(r"cuda(:[0-9]+)?", r["device"]):
         raise ValueError("设备应为 cuda 或 cuda:N")
     args += [str(out.resolve()), "--device", r["device"]]
+    calculator = r.get("backend", "auto")
+    if calculator != "auto":
+        from catpipe_engine.backends import resolve_backend
+        resolve_backend(r["model"], calculator)
+        args.extend(["--calculator-backend" if cmd == "dimer" else "--backend", calculator])
     if type(r["d3"]) is not bool:
         raise ValueError("请选择 D3 开关")
     if r["d3"]:
@@ -102,7 +107,7 @@ def interactive(d, cli):
         req[name] = str(pick(label, ["*.json","MODECAR*"], "MODECAR" if name == "mode" else name+".json")) if kind == "file" else ask(label)
     req.update(out=ask(dest), device=ask("设备", calc.get("device", "cuda:0")),
                d3=choose("启用 D3", ("y","n"), "y" if plan.get("with_D3", True) else "n") == "y",
-               d3_backend=calc.get("d3_backend", "auto"),
+               backend=calc.get("backend", "auto"), d3_backend=calc.get("d3_backend", "auto"),
                d3_damping=calc.get("d3_damping", "zero"),
                options=ask("可选 CLI 参数，例如 "+hint))
     args = arguments(req)

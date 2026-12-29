@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .constraints import add_constraint_args, constraint_args
-from .engine import Engine
+from .backends import HPNN_BACKENDS, create_engine
 from .hopping import HoppingResult, Minimum
 
 
@@ -74,6 +74,7 @@ def main():
     parser.add_argument('--d3',action='store_true')
     parser.add_argument('--resume',action='store_true',help='Continue until the requested total hop count')
     parser.add_argument('--device',default='cuda:0')
+    parser.add_argument("--calculator-backend", choices=HPNN_BACKENDS, default="hpnn")
     for name,default in dict(hops=10,walkers=1,seed=42,md_steps=600,md_min_steps=80,
                              md_minima=2,opt_steps=500,temperature=1000.,max_temperature=5000.,
                              energy_window=.5,dt=.25,fmax=.03,tolerance=.25,
@@ -83,6 +84,7 @@ def main():
     add_constraint_args(parser)
     args = parser.parse_args()
     folder = args.output
+    calculator_backend = vars(args).pop("calculator_backend")
     opts = vars(args).copy()
     for k in ('model','input','output','device','d3','resume'):
         opts.pop(k)
@@ -95,6 +97,8 @@ def main():
         atoms = read_slab(args.input)
     settings = dict(opts,d3=args.d3,model_sha256=sha256(args.model.read_bytes()).hexdigest(),
                     input_sha256=sha256(args.input.read_bytes()).hexdigest())
+    if calculator_backend == "hpnn2":
+        settings["calculator_backend"] = calculator_backend
     signature = {k:v for k,v in settings.items() if k!='hops'}
     checkpoint = folder/'checkpoint.npz'
     restart = _load(checkpoint,signature) if args.resume else None
@@ -102,7 +106,8 @@ def main():
         parser.error('--hops must be at least the completed hop count')
     if not args.resume and folder.exists():
         parser.error('Choose a new output directory or --resume')
-    engine = Engine(args.model,device=args.device,d3=args.d3)
+
+    engine = create_engine(args.model, backend=calculator_backend, device=args.device, d3=args.d3)
     folder.mkdir(parents=True,exist_ok=args.resume)
     log = folder/'history.jsonl'
     def progress(result):

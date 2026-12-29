@@ -139,7 +139,7 @@ def dispatch(args):
         return show(dict(output=root, device=p.device, d3=p.plan.get("with_D3", True), d3_backend=p.d3_backend, d3_damping=p.d3_damping,
                          species=p.species, reactions=len(p.tasks), rows=[j.preview for j in jobs]))
     engine = None
-    auto = p.batch_size == "auto" and p.backend == "hpnn"
+    auto = p.batch_size == "auto" and p.backend in ("hpnn", "hpnn2")
     if args.stage != "analyze":
         engine = project.campaign_engine(p, args.stage)
     states = run_surfaces(engine, jobs, root, stage=args.stage, resume=args.resume, auto_batch=auto)

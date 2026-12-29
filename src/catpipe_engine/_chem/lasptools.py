@@ -161,23 +161,11 @@ def readfor(arc:str):
     return(blocked)
 
 def stru2poslist(stru:list):   #do not write POSCAR, put each lines in a list to form "POS" to  construct stuct object
-    lattice = stru[2].strip().split()
-    a = float(lattice[1])
-    b = float(lattice[2])
-    c = float(lattice[3])
-    alpha = float(lattice[4])
-    beta = float(lattice[5])
-    gamma = float(lattice[6])
-    #print([a,b,c,alpha,beta,gamma])
-    a_car = [a, 0, 0]
-    bx = b*np.cos(gamma*np.pi/180)
-    by = np.sqrt(b*b-bx*bx)
-    b_car = [bx,by,0]
-    cx = c*np.cos(beta*np.pi/180)
-    cy = c*np.cos(alpha*np.pi/180)
-    cz = np.sqrt(c*c- cx*cx - cy*cy)
-    c_car = [cx,cy,cz]
-    #print(a_car,b_car,c_car)
+    from ase.geometry import cellpar_to_cell
+    # ARC uses alpha = angle(b,c). For oblique a,b, c_y also depends
+    # on beta and gamma. Match the standard orientation used by _block.
+    params = [float(x) for x in stru[2].split()[1:7]]
+    a_car, b_car, c_car = cellpar_to_cell(params)
     pos = {}
     ele_order = []   # 元素按首次出现顺序动态确定 (取代写死的 ["Fe","C","O","H",...])
     for line in range(3,len(stru)-2):

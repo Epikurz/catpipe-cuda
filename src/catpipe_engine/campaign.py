@@ -9,6 +9,7 @@ from pathlib import Path
 from time import perf_counter
 
 from ._chem import ADS, GRAPH
+from .transfer_groups import GROUPS
 from .pipeline import _write
 from .relax_queue import relax_stage
 from .parallel_ts import schedule
@@ -65,8 +66,8 @@ def normalize(plan):
             elif typ == "transfer":
                 left = [raw["A_is"], raw["B_is"]]
                 right = [raw["A_fs"], raw["B_fs"]]
-                if (raw["X"] not in ("H", "O") or
-                        composition(left[:1]) != composition(right[:1]) + Counter([raw["X"]]) or
+                if (raw["X"] not in GROUPS or
+                        composition(left[:1]) != composition(right[:1]) + Counter(GROUPS[raw["X"]]) or
                         sorted(left) == sorted(right)):
                     raise ValueError(f"Invalid transfer {raw}")
             else:
@@ -279,7 +280,7 @@ def _network(engine, slab, directory, plan, *, stage, resume):
         _write(root/"signature.json", stamp)
     emit = Events(root)
     emit("start", stage=stage, resume=resume, species=len(species), reactions=len(tasks),
-         device=str(engine.device), batch=engine.batch_size, model=str(engine.model_path))
+         backend=getattr(engine, "backend", "hpnn"), device=str(engine.device), batch=engine.batch_size, model=str(engine.model_path))
     surface_dir = root/"surface"
     prepared = surface_dir/"surface.vasp"
     surface = read(surface_dir/"status.json")
@@ -430,13 +431,13 @@ def _network(engine, slab, directory, plan, *, stage, resume):
 
 def launch(args, plan):
     """Shared entry point for catpipe-network and CatPipe-format catpipe-pipeline."""
-    from .backends import create_engine, resolve_backend
+    from .backends import HPNN_BACKENDS, create_engine, resolve_backend
     normalize(plan)
     engine = None
     if args.stage != "analyze":
-        hpnn = resolve_backend(args.model) == "hpnn"
-        options = {"solver_cache_size": 1} if hpnn else {}
-        engine = create_engine(args.model, device=args.device, batch_size=args.batch_size,
+        kind = resolve_backend(args.model, getattr(args, "backend", "auto"))
+        options = {"solver_cache_size": 1} if kind in HPNN_BACKENDS else {}
+        engine = create_engine(args.model, backend=kind, device=args.device, batch_size=args.batch_size,
                                d3_backend=getattr(args, "d3_backend", "auto"),
                                stage=args.stage or "search", d3=plan.get("with_D3", True), **options)
     result = run_network(engine, args.slab, args.output, plan,
@@ -450,8 +451,8 @@ def main():
     for name in ("model", "slab", "plan", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--batch-size", type=int, default=8)
-    from .backends import add_d3_backend
-    add_d3_backend(parser)
+    from .backends import add_backend_args
+    add_backend_args(parser)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--stage", choices=["prepare", "filter", "search", "analyze"], default="search")
     parser.add_argument("--resume", action="store_true")

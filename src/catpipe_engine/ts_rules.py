@@ -88,13 +88,14 @@ class CatPipeRules:
         self.mass_weighted_screen = mass_weighted_screen
         from ._chem.fs_generator import get_is_index
         from ._chem.lasptools import all2struct, readstr
+        from .transfer_groups import GROUPS, identify
         from ._chem.transfer_validation import oxygen_metadata, oxygen_settings
         from ._chem.vacancy import SITE_FILE
 
         cfg = Path(config).resolve()
         data = json.loads(cfg.read_text())
         self.kind = reaction["type"]
-        self.settings = oxygen_settings(data,reaction) if self.kind=="transfer" and reaction.get("X")=="O" else {}
+        self.settings = oxygen_settings(data,reaction) if self.kind=="transfer" and reaction.get("X")!="H" else {}
         self.factor = reaction.get("overlap_factor", .7)
         self.reaction = reaction
         self.ads = json.loads((cfg.parent/data.get("adsjson",ADS)).read_text())
@@ -127,18 +128,24 @@ class CatPipeRules:
                     self.limit = -400 if "H" in self.products else -100
                 else:
                     self.limit = -10
-            elif self.kind == "transfer" and reaction["X"] in ("H","O"):
+            elif self.kind == "transfer" and reaction["X"] in GROUPS:
                 groups = {key:list(reaction[key]) for key in ("is_atoms_A","is_atoms_B")}
                 self.donor,self.acceptor = groups.values()
                 if not self.donor or not self.acceptor:
                     raise ValueError("Transfer requires donor and acceptor indices")
                 self.ids = sorted(_indices(self.donor+self.acceptor,len(initial),"transfer").tolist())
                 self.limit = -400
-                if reaction["X"] == "O":
+                if reaction["X"] != "H":
                     self.limit = self.settings["o_transfer_freq_min"]
-                    self.metadata = oxygen_metadata(*readstr(str(path)),groups,self.settings)
+                    if reaction["X"] == "O":
+                        self.metadata = oxygen_metadata(*readstr(str(path)),groups,self.settings)
+                    else:
+                        mapped = identify(initial, final, self.donor, self.acceptor,
+                                          self.settings["o_transfer_bond_factor"], reaction["X"])
+                        self.metadata = dict(**groups, **mapped, active_atoms=self.ids,
+                                             symbols=initial.get_chemical_symbols())
             else:
-                raise ValueError("Expected dissociate, diffuse or H/O transfer")
+                raise ValueError("Expected dissociate, diffuse or supported transfer")
 
     def indices(self, a):
         if self.kind != "diffuse":
@@ -211,5 +218,5 @@ class CatPipeRules:
                 quality = classify_hydrogen_mode(a,v,freq,self.donor,self.acceptor)
             else:
                 modes = [(vib.mode(i),float(f)) for i,f in enumerate(vib.frequencies_cm1)]
-                quality,_,info["oxygen"] = classify_oxygen_mode(a,modes,self.metadata,self.settings)
+                quality,_,info["oxygen" if self.reaction["X"]=="O" else "transfer"] = classify_oxygen_mode(a,modes,self.metadata,self.settings)
         return dict(info,quality=quality)

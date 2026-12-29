@@ -102,6 +102,12 @@ def read_json(path):
 def reaction(text):
     """Use CatPipe's stoichiometry checks to resolve donor/product orientation."""
     from catpipe_engine.campaign import normalize
+    from catpipe_engine.transfer_groups import GROUPS
+    # Explicit X disambiguates e.g. CH3CO + COH -> CO + CH3COH.
+    text, _, requested = text.partition(" X=")
+    requested = requested.strip()
+    if requested and requested not in GROUPS:
+        raise ValueError(f"Unsupported transfer group {requested}")
     words = text.split()
     if len(words) == 2 and words[0] in ("ads", "diff"):
         return ("adsorption", words[1]) if words[0] == "ads" else ("diffuse", dict(is_name=words[1]))
@@ -111,16 +117,16 @@ def reaction(text):
         if len(left) == 1 and len(right) == 2:
             return "dissociate", dict(is_name=left[0], fs_name1=right[0], fs_name2=right[1])
         if len(left) == len(right) == 2:
-            for a, b in (left, left[::-1]):
-                for c, d in (right, right[::-1]):
-                    for element in ("H", "O"):
+            for element in ([requested] if requested else GROUPS):
+                for a, b in (left, left[::-1]):
+                    for c, d in (right, right[::-1]):
                         row = dict(A_is=a, A_fs=c, B_is=b, B_fs=d, X=element)
                         try:
                             normalize({"transfer": [row]})
                         except ValueError:
                             continue
                         return "transfer", row
-            raise ValueError("无法匹配 H/O 转移，请检查物种和元素守恒")
+            raise ValueError("无法匹配原子或基团转移，请检查物种和元素守恒")
     raise ValueError("支持 CO = C + O、CO + CO = CO2 + C、diff CO 或 ads CO")
 
 
@@ -486,10 +492,15 @@ def advanced(d):
     data = deepcopy(d.data)
     plan = project.merge(d.plan(), data)
     key = numbered("高级设置", ["反应能筛选", "搜索策略和并行调度", "双下坡和质量加权",
-                           "固定原子编号", "构型采样", "末态去重", "NEB、Dimer 与频率", "输出控制"])
+                           "固定原子编号", "构型采样", "末态去重", "NEB、Dimer 与频率", "输出控制", "计算后端"])
     if not key:
         return
-    if key >= 4:
+    if key == 9:
+        setting(data, "calculator", "backend", project.LABELS["backend"], "auto")
+        if d.model:
+            from catpipe_engine.backends import resolve_backend
+            resolve_backend(d.model, data["calculator"]["backend"])
+    elif key >= 4:
         advanced_fields(data, ("surface","sampling","fs_options","ts_options","output")[key-4])
     elif key == 1:
         setting(data, "search", "energy_filter", "筛选方式", plan.get("energy_filter", "absolute"))
@@ -702,7 +713,7 @@ def show(d):
   15  Instruction 操作指南     16  继续输入向导
   17  环境诊断                 18  GPU 单点检查
   19  分阶段执行与监控         20  结果查询与归档
-  21  未验证反应补算           22  高级设置
+  21  未验证反应补算           22  高级设置与计算后端
   23  多卡拆分反应计划         24  OneClick 网络分析
   25  指定产物 PES 搜索        26  导入吸附物 ADS / HPNN 弛豫
   27  生成、保存与勾选反应库   28  独立计算工具箱

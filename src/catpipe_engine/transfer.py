@@ -1,4 +1,4 @@
-"""Two-site H/O transfer with explicit fragment identities and mapped endpoints."""
+"""Two-site atom or group transfer with explicit fragment identities and mapped endpoints."""
 from collections import Counter
 from dataclasses import dataclass
 import json
@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .transfer_groups import GROUPS, cuts
 from ._chem import ADS, GRAPH
 from .catpipe_output import _paths, _target
 from .geometry import overlaps
@@ -25,15 +26,15 @@ class TransferOutput:
 
 def _templates(db, donor, acceptor, element):
     from ase import Atoms
-    if element not in ("H", "O") or any(isinstance(g,str) or len(g)!=2 for g in (donor,acceptor)):
-        raise ValueError("Specify H or O and two (initial, final) species pairs")
+    if element not in GROUPS or any(isinstance(g,str) or len(g)!=2 for g in (donor,acceptor)):
+        raise ValueError("Specify a supported transferred atom or group and two (initial, final) species pairs")
     parts = []
     for name in (*donor,*acceptor):
         if not db.get(name):
             raise ValueError(f"Unknown or empty species {name}")
         parts.append(Atoms([r[3] for r in db[name]],positions=[r[:3] for r in db[name]]))
     ai,af,bi,bf = [Counter(a.get_chemical_symbols()) for a in parts]
-    if ai != af+Counter([element]) or bf != bi+Counter([element]):
+    if ai != af+Counter(GROUPS[element]) or bf != bi+Counter(GROUPS[element]):
         raise ValueError(f"Exactly one {element} must move from donor to acceptor")
     return parts
 
@@ -46,6 +47,9 @@ def _enumerate(slab, parts, element, site, height, min_cores, max_distance,
     if not all(slab.pbc[:2]) or slab.cell.volume < 1.e-10:
         raise ValueError("Transfer requires a periodic surface and a finite vacuum cell")
     slab = slab.copy()
+    slab.pbc = (True,True,False)
+    if overlaps([slab],factor,device=device)[0]:
+        raise ValueError("Bare slab already violates the overlap cutoff; check the relaxed surface")
     slab.pbc = True
     standard, rotation = slab.cell.standard_form()
     if standard[0,0] < 0:
@@ -81,9 +85,17 @@ def _enumerate(slab, parts, element, site, height, min_cores, max_distance,
     points = np.array(list(unique.values())) @ slab.cell.array
     points += height * rotation[2]
     ai,af,bi,bf = parts
-    x = [k for k,a in enumerate(ai) if a.symbol==element]
-    core = [k for k,a in enumerate(ai) if a.symbol!=element]
-    targets = [k for k,a in enumerate(bi) if a.symbol!=element] or list(range(len(bi)))
+    if element in ("H", "O"):
+        x = [k for k,a in enumerate(ai) if a.symbol==element]
+        core = [k for k,a in enumerate(ai) if a.symbol!=element]
+        targets = [k for k,a in enumerate(bi) if a.symbol!=element] or list(range(len(bi)))
+    else:
+        # Exclude the moved leaves from core distances. In CC the two
+        # carbon atoms have identical symbols but only one is transferred.
+        centers = _template_centers(parts, element)
+        x = sorted({c["x"] for c in centers})
+        core = sorted({c["donor"] for c in centers})
+        targets = sorted({c["acceptor"]-len(ai) for c in centers})
     if not core:
         raise ValueError("Donor requires a non-transferred core")
     offsets = [a.positions @ rotation for a in parts]
@@ -91,11 +103,24 @@ def _enumerate(slab, parts, element, site, height, min_cores, max_distance,
         rel = offsets[2][targets][None,:,:]-offsets[0][indices][:,None,:]
         v = delta[:,None,None,:]+rel
         return find_mic(v.reshape(-1,3), slab.cell, (True,True,False))[1].reshape(len(delta),-1).min(1)
+    def separate(delta, k):
+        from ase.data import covalent_radii
+        rel = offsets[k+2][None,:,:] - offsets[k][:,None,:]
+        radii = covalent_radii[parts[k].numbers][:,None] + covalent_radii[parts[k+2].numbers]
+        v = delta[:,None,None,:] + rel
+        lengths = find_mic(v.reshape(-1,3), slab.cell, (True,True,False))[1]
+        return (lengths.reshape(len(delta),-1) > 1.25*radii.ravel()).all(axis=1)
+
     candidates = []
     for i,origin in enumerate(points[:len(anchors)]):
         delta = points-origin
         dist = nearest(delta,x)
         valid = (dist < max_distance) & (nearest(delta,core) >= min_cores)
+        # A short root distance alone can fuse the fragments at the other
+        # endpoint, especially for methyl transfers. Check both before ranking.
+        if element not in ("H","O") and valid.any():
+            subset = delta[valid]
+            valid[valid] = separate(subset,0) & separate(subset,1)
         for j in np.flatnonzero(valid):
             if i != j:
                 candidates.append((float(dist[j]),i,int(j)))
@@ -210,24 +235,36 @@ def _variants(initial, final, ig, fg, element, interchangeable, graphs=None):
             node_match=nx.algorithms.isomorphism.categorical_node_match("symbol",None)
         ).isomorphisms_iter()
     for donor,acceptor in ([ig,ig[::-1]] if interchangeable else [ig]):
-        for x in donor:
-            if initial[x].symbol!=element or left.degree(x)!=1:
-                continue
-            d = next(iter(left[x]))
-            for y in fg[1]:
-                if final[y].symbol!=element or right.degree(y)!=1:
-                    continue
-                target = next(iter(right[y]))
-                for ma in matches(set(donor)-{x},fg[0]):
-                    for mb in matches(acceptor,set(fg[1])-{y}):
-                        perm = np.arange(len(initial))
-                        for i,j in {**ma,**mb,x:y}.items():
-                            perm[i] = j
+        for x,d,moved in cuts(left, donor, element):
+            for y,target,received in cuts(right, fg[1], element):
+                for ma in matches(set(donor)-moved,fg[0]):
+                    for mb in matches(acceptor,set(fg[1])-received):
                         a = next(i for i in acceptor if mb[i]==target)
-                        yield perm,dict(type="transfer",X=element,is_atoms_A=donor,
-                                        is_atoms_B=acceptor,fs_atoms_A=sorted(ma),
-                                        fs_atoms_B=sorted(acceptor+[x]),
-                                        centers=[dict(x=x,donor=d,acceptor=a)])
+                        for mx in matches(moved,received):
+                            if mx[x] != y:
+                                continue
+                            perm = np.arange(len(initial))
+                            for i,j in {**ma,**mb,**mx}.items():
+                                perm[i] = j
+                            yield perm,dict(type="transfer",X=element,is_atoms_A=donor,
+                                            is_atoms_B=acceptor,fs_atoms_A=sorted(ma),
+                                            fs_atoms_B=sorted(set(acceptor)|moved),
+                                            transferred_atoms=sorted(moved),
+                                            centers=[dict(x=x,donor=d,acceptor=a)])
+
+
+def _template_centers(parts, element):
+    def combine(a,b):
+        atoms = a+b
+        atoms.positions[len(a):,0] += 30.
+        return atoms, [list(range(len(a))), list(range(len(a),len(atoms)))]
+    ai,af,bi,bf = parts
+    start,ig = combine(ai,bi)
+    end,fg = combine(af,bf)
+    centers = [r["centers"][0] for _,r in _variants(start,end,ig,fg,element,False)]
+    if not centers:
+        raise ValueError(f"Templates do not support an intact {element} transfer")
+    return centers
 
 
 def _endpoints(out, n, size, pair_mode):

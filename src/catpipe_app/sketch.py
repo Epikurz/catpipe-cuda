@@ -121,7 +121,7 @@ def reject_overlap(a):
 
 
 def optimize(req):
-    from catpipe_engine import Engine
+    from catpipe_engine import Engine, HPNN2Engine
     from catpipe_engine.constraints import height_limit, selection
     import numpy as np
     a = structure(req["frame"])
@@ -145,7 +145,8 @@ def optimize(req):
     if not model.is_file() or req.get("confirm") is not True:
         raise ValueError("请选择并确认可信的 PTH 文件")
     project.validate_value("d3", req["d3"], bool)
-    engine = Engine(model, device=req["device"], batch_size=1, d3=req["d3"])
+    calculator = HPNN2Engine if req.get("backend") == "hpnn2" else Engine
+    engine = calculator(model, device=req["device"], batch_size=1, d3=req["d3"])
     result, = engine.optimize([a], fixed_indices=np.flatnonzero(fixed).tolist(), fmax=fmax, steps=steps)
     final = a.copy()
     final.positions[:] = result.positions

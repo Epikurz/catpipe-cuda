@@ -47,7 +47,7 @@ def infer_segment(initial, final, rules):
     parent = rules.reaction
     factor = 1.15
     if parent["type"]=="transfer":
-        factor = rules.settings["o_transfer_bond_factor"] if parent["X"]=="O" else 1.25
+        factor = rules.settings["o_transfer_bond_factor"] if parent["X"]!="H" else 1.25
     left,right = (_graph(a,ids,factor) for a in (initial,final))
     def edges(g):
         return {tuple(sorted(e)) for e in g.edges}
@@ -82,16 +82,18 @@ def infer_segment(initial, final, rules):
         if len(shared)!=1:
             return unknown("unrelated_bonds")
         x = shared.pop()
-        d = next(i for i in lost[0] if i!=x)
         a = next(i for i in gained[0] if i!=x)
         donor = nx.node_connected_component(left,x)
         acceptor = nx.node_connected_component(left,a)
-        if (initial[x].symbol not in ("H","O") or donor & acceptor or
-                len(donor)+len(acceptor)!=len(ids) or left.degree(x)!=1 or right.degree(x)!=1):
+        from .transfer_groups import identify
+        try:
+            mapped = identify(initial,final,sorted(donor),sorted(acceptor),factor)
+        except ValueError:
             return unknown("unsupported_transfer")
-        return dict(common,type="transfer",X=initial[x].symbol,is_atoms_A=sorted(donor),
-                    is_atoms_B=sorted(acceptor),centers=[dict(x=x,donor=d,acceptor=a)],
-                    **oxygen_overrides(parent)),evidence
+        if len(donor)+len(acceptor)!=len(ids):
+            return unknown("unsupported_transfer")
+        return dict(common,type="transfer",is_atoms_A=sorted(donor),
+                    is_atoms_B=sorted(acceptor), **mapped, **oxygen_overrides(parent)),evidence
 
     if lost or gained:
         return unknown("unsupported_bond_changes")

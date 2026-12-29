@@ -7,7 +7,7 @@ import numpy as np
 from .constraints import selection
 
 
-def save_queue(root, pairs, options, *, d3=None, d3_damping=None):
+def save_queue(root, pairs, options, *, d3=None, d3_damping=None, backend=None):
     from .workflow import _json_default
 
     path = Path(root) / "pair_inputs.npz"
@@ -17,7 +17,7 @@ def save_queue(root, pairs, options, *, d3=None, d3_damping=None):
                  is_rep_eV=getattr(p, "is_energy", None), fs_rep_eV=getattr(p, "fs_energy", None),
                  fs_member=p.fs_member, total_move_A=p.total_move)
             for i, p in enumerate(pairs)]
-    metadata = json.dumps(dict(version=1, pairs=rows, ts_options=options, d3=d3, d3_damping=d3_damping),
+    metadata = json.dumps(dict(version=1, pairs=rows, ts_options=options, backend=backend, d3=d3, d3_damping=d3_damping),
                           allow_nan=False, default=_json_default)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as stream:
@@ -66,7 +66,7 @@ def main():
     """Run one archived pair into a separate output directory."""
     import argparse
     from .auto_ts_cli import save_auto_ts
-    from .backends import create_engine, add_d3_backend
+    from .backends import create_engine, add_backend_args
 
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("model", type=Path)
@@ -76,7 +76,8 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--d3", action=argparse.BooleanOptionalAction, default=None)
-    add_d3_backend(parser)
+    add_backend_args(parser)
+    parser.set_defaults(backend=None)
     parser.add_argument("--d3-damping", choices=("zero", "bj"))
     parser.add_argument("--options", type=json.loads, default={}, help="JSON Auto-TS overrides")
     args = parser.parse_args()
@@ -93,7 +94,8 @@ def main():
     damping = args.d3_damping or damping or "zero"
     if d3 is None:
         parser.error("Choose --d3 or --no-d3 for an archive without dispersion metadata")
-    engine = create_engine(args.model, device=args.device, batch_size=args.batch_size,
+    backend = args.backend or ("hpnn2" if meta.get("backend") == "hpnn2" and args.model.suffix.lower() == ".pth" else "auto")
+    engine = create_engine(args.model, backend=backend, device=args.device, batch_size=args.batch_size,
                            stage="search", d3=d3, d3_damping=damping, d3_backend=args.d3_backend)
     result = replay_pair(engine, args.directory, args.priority, **args.options)
     save_auto_ts(result, args.output)

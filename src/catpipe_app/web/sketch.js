@@ -226,7 +226,7 @@ function sketchEditor() {
     result.textContent='正在运行 HPNN 弛豫…';
     try {
       const res=await api('sketch-opt',{frame:data,selected:target,confirm:true,device:value('drawDevice'),
-        model,d3:value('drawD3'),fraction:value('drawFix'),fmax:value('drawFmax'),steps:value('drawSteps')});
+        model,backend:value('calculator.backend')==='hpnn2'?'hpnn2':'hpnn',d3:value('drawD3'),fraction:value('drawFix'),fmax:value('drawFmax'),steps:value('drawSteps')});
       remember();data=res.frame;seeds=target;
       if(active>=0)setCoords(data.atoms[active].slice(1));
       await update();

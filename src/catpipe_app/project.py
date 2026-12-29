@@ -53,8 +53,8 @@ PERFORMANCE = {
 FIELDS = {
     "performance": dict.fromkeys(PERFORMANCE, int),
     "project": {"reactions": str, "output": str},
-    "calculator": {"backend": ("auto", "hpnn", "turbomace", "eqv2"), "model": str, "device": str, "batch_size": "batch",
-                   "d3_backend": ("auto", "fast", "reference"),
+    "calculator": {"backend": ("auto", "hpnn", "hpnn2", "turbomace", "eqv2"), "model": str, "device": str, "batch_size": "batch",
+                   "d3_backend": ("auto", "fast", "reference", "turbomace"),
                    "dispersion": ("d3", "none"), "d3_damping": ("zero", "bj")},
     "surface": {"structure": str, "fixed_indices": "indices", "is_region": ("auto", "full"), "fix_bottom_fraction": "fraction", "carbon_vacancy": bool},
     "optimization": {"fmax": float, "max_steps": int, "batch_is": bool, "batch_fs": bool, "overlap_pairing": bool},
@@ -79,7 +79,7 @@ LABELS = {
     **PERFORMANCE,
     "d3_backend": "CC-D3 实现（CUDA 默认 fast）",
     "d3_damping": "D3 阻尼（默认 zero）",
-    "backend": "计算后端（auto 按模型扩展名选择）",
+    "backend": "计算后端（.pth 默认 hpnn，hpnn2 启用 CUDA 样条插值）",
     "fixed_indices": "固定原子编号（从 0 开始，逗号分隔）",
     "max_is": "解离初态上限", "max_fs_num": "解离末态上限（0 不限）",
     "max_structures": "转移构型上限", "en_window": "初态能窗 eV",
@@ -391,7 +391,7 @@ def campaign_engine(p, stage):
     from catpipe_engine.backends import create_engine
     batch = p.batch_size
     options = {}
-    if p.backend == "hpnn":
+    if p.backend in ("hpnn", "hpnn2"):
         options["solver_cache_size"] = 1
         if batch == "auto":
             batch = 1

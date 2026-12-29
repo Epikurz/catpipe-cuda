@@ -154,8 +154,8 @@ def main():
     parser.add_argument("slab", type=Path)
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
-    from .backends import add_d3_backend
-    add_d3_backend(parser)
+    from .backends import add_backend_args
+    add_backend_args(parser)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--d3", action="store_true")
@@ -172,7 +172,7 @@ def main():
         parser.error("--resume and --stage require a CatPipe network plan")
     if args.output.exists():
         parser.error("Output directory already exists")
-    engine = create_engine(args.model, stage="search", d3_backend=args.d3_backend, device=args.device, batch_size=args.batch_size, d3=args.d3)
+    engine = create_engine(args.model, backend=args.backend, stage="search", d3_backend=args.d3_backend, device=args.device, batch_size=args.batch_size, d3=args.d3)
     engine.model_path = args.model.resolve()
     result = run_pipeline(engine, args.slab, args.output, **plan)
     if result["errors"]:
