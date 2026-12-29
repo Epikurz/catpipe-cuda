@@ -65,3 +65,5 @@ CatPipe CUDA 原创部分采用 [Apache License 2.0](LICENSE)。内置 TurboMACE
 ## 0.7.1
 
 TurboMACE 解离终态筛选支持[单帧异常隔离和原子塌缩检测](docs/FS_GUARD.md)。
+
+[OC20NEB 吸附物库说明](docs/OC20_ADS.md)列出新增的 25 个片段、来源及 CC BY 4.0 署名信息。

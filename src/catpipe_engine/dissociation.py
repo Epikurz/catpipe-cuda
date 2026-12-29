@@ -241,7 +241,9 @@ def _bond_graph(atoms, ids):
         from ase.geometry import find_mic
         _, dist = find_mic(dx, atoms.cell, atoms.pbc)
     radii = covalent_radii[atoms.numbers]
+    from ._chem.bond_window import HH_LIMIT
     cut = 1.15 * (radii[i] + radii[j])
+    cut[(atoms.numbers[i] == 1) & (atoms.numbers[j] == 1)] = HH_LIMIT
     # Preserve ASE's scalar decision at either floating-point boundary.
     for k in np.flatnonzero((abs(dist - .1) < 1e-10) | (abs(dist - cut) < 1e-10)):
         dist[k] = atoms.get_distance(i[k], j[k], mic=True)

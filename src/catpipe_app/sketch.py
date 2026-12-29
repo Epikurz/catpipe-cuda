@@ -49,11 +49,12 @@ def bonds(atoms):
     """Same radius window as ADS. Metal contacts are only visual guides."""
     from ase.data import covalent_radii
     from ase.neighborlist import neighbor_list
+    from catpipe_engine._chem.bond_window import in_window, neighbor_cutoffs
     radii = covalent_radii[atoms.numbers]
     result = []
-    i, j, dv, dist = neighbor_list("ijDd", atoms, 1.15*radii+1e-10)
+    i, j, dv, dist = neighbor_list("ijDd", atoms, neighbor_cutoffs(atoms.numbers, radii))
     for a, b, vector, d in zip(i.tolist(), j.tolist(), dv, dist):
-        if a >= b or not .78 <= d/(radii[a]+radii[b]) <= 1.15:
+        if a >= b or not in_window(d, radii[a]+radii[b], atoms.numbers[a] == atoms.numbers[b] == 1):
             continue
         count = sum(atoms[k].symbol in "CHON" for k in (a,b))
         if count:

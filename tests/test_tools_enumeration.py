@@ -85,7 +85,7 @@ def repository_expected():
 
 def test_repository_library_matches_independent_join_oracle(repository_expected):
     generated = reactions.generate_all_reactions(DATA)
-    assert len(repository_expected) == len(generated) == 190
+    assert len(repository_expected) == len(generated) == 240
     assert relation_keys(generated) == repository_expected
     assert all(set(r) == {"is_name", "fs_name1", "fs_name2"} for r in generated)
 

@@ -2,6 +2,7 @@ from io import StringIO
 import numpy as np
 from ase.data import covalent_radii
 from .arc_geometry import iter_arc_frames
+from .bond_window import HH_LIMIT
 O_VALIDATION_VERSION = 2
 _H_TRANSFER_TS_BOND_FACTOR = 1.8
 O_TRANSFER_KEYS = ("o_transfer_freq_min", "o_transfer_imag_noise",
@@ -38,7 +39,10 @@ def _bonds(atoms, active, factor):
     for n, i in enumerate(active):
         for j in active[n + 1:]:
             distance = atoms.get_distance(i, j, mic=True)
-            if .1 < distance <= factor * (radii[i] + radii[j]):
+            upper = factor * (radii[i] + radii[j])
+            if factor == 1.15 and atoms.numbers[i] == atoms.numbers[j] == 1:
+                upper = HH_LIMIT
+            if .1 < distance <= upper:
                 bonds.add(tuple(sorted((i, j))))
     return bonds
 

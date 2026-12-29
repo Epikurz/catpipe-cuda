@@ -6,6 +6,7 @@ from networkx.algorithms import isomorphism
 import networkx as nx
 from networkx.algorithms.isomorphism import GraphMatcher
 from .nx_compat import node_link_graph
+from .bond_window import HH_LIMIT, in_window
 import itertools
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -529,7 +530,7 @@ class struct(object):
                 rj = covalent_radii[atomic_numbers[atom_j[3]]]
                 dist = self.dist3d(atom_i,atom_j)
                 row_i.append(dist)
-                if 0.78*(ri + rj) <= dist <= 1.15*(ri + rj):
+                if in_window(dist, ri+rj, atom_i[3] == atom_j[3] == "H"):
                     disttree[i][j] = dist
                 if 0.78*(ri + rj) <= dist <= 1.6*(ri + rj):
                     fartree[i][j] = dist
@@ -583,6 +584,10 @@ class struct(object):
             radius_sums = radii[i] + radii[i + 1:]
             limit = bond_max.default if isinstance(bond_max, TargetBondLimit) else bond_max
             lower, upper = bond_min * radius_sums, limit * radius_sums
+            if limit == 1.15 and atom[3] == "H":
+                for offset, other in enumerate(atomlist[i + 1:]):
+                    if other[3] == "H":
+                        upper[offset] = HH_LIMIT
             if isinstance(bond_max, TargetBondLimit) and tuple(atom) in bond_max.atoms:
                 for offset, other in enumerate(atomlist[i + 1:]):
                     if tuple(other) in bond_max.atoms:

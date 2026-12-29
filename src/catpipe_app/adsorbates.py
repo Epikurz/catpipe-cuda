@@ -50,6 +50,7 @@ def candidates(atoms, wanted):
     import numpy as np
     from ase.data import covalent_radii
     from ase.neighborlist import neighbor_list
+    from catpipe_engine._chem.bond_window import in_window, neighbor_cutoffs
 
     indices = [i for i, s in enumerate(atoms.get_chemical_symbols()) if s in "CHON"]
     if not indices:
@@ -62,9 +63,9 @@ def candidates(atoms, wanted):
     graph.add_nodes_from(range(len(part)))
     offsets = {}
     conflicts = set()
-    ii, jj, ss, dd = neighbor_list("ijSd", part, 1.15*radii + 1e-10)
+    ii, jj, ss, dd = neighbor_list("ijSd", part, neighbor_cutoffs(part.numbers, radii))
     for i, j, shift, dist in zip(ii.tolist(), jj.tolist(), ss, dd):
-        if not .78 <= dist/(radii[i]+radii[j]) <= 1.15:
+        if not in_window(dist, radii[i]+radii[j], part.numbers[i] == part.numbers[j] == 1):
             continue
         if (i, j) in offsets and not np.array_equal(offsets[i, j], shift):
             conflicts.add(i)

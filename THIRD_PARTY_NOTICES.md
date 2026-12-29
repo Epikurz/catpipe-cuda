@@ -37,3 +37,12 @@ model weights and datasets are external and subject to their respective terms.
 Copyright (c) Meta, Inc. and its affiliates.
 The MIT permission and warranty terms reproduced in the linked MIT notice
 also apply to material derived from FAIR-Chem.
+
+## OC20NEB adsorbate fragments
+
+The 25 additional molecular coordinate sets in the adsorbate library are
+adapted from [OC20NEB](https://facebookresearch.github.io/fairchem/oc20neb/)
+by Wander et al., [CatTSunami](https://arxiv.org/abs/2405.02078),
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+[Source records and modifications](docs/OC20_ADS.md) identify the selected
+endpoints, periodic unwrapping, translation and extracted bond graphs.
