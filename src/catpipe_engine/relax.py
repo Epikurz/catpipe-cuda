@@ -29,6 +29,8 @@ def _ptrs(*arrays):
 
 def _queue_predictor(engine, batch, ids, coords, status, width, stream, kernels, with_stress=False, per_slot=False, refill=False):
     """Static graph inputs for the relaxation and Dimer queues."""
+    if engine.backend == "eqv2":
+        return engine.queue_predictor(batch, ids, coords, refill, with_stress)
     if engine.backend == "turbomace":
         from .turbo_tensors import search_predictor
         return search_predictor(engine, batch, ids, coords, refill)
@@ -154,7 +156,7 @@ def optimize(engine, structures, *, fixed_indices=(), active_indices=None,
              alpha=12., memory=24, batch_size=None, criterion="norm", check_interval=4,
              neighbor_capacity=64, chunk_size=100):
     """Optimize independent structures. Fixed indices are zero-based and shared."""
-    weight = engine.model.z_emb.weight
+    weight = (next(engine.model.parameters()) if engine.backend=="eqv2" else engine.model.z_emb.weight)
     if not weight.is_cuda or weight.dtype != torch.float32:
         raise ValueError("Native LBFGS requires a float32 CUDA model")
     if torch.is_autocast_enabled():

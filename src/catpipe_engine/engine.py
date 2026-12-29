@@ -32,7 +32,7 @@ class Structure:
 class Prediction:
     energy: float
     forces: np.ndarray
-    stress: np.ndarray  # xx yy zz yz xz xy
+    stress: np.ndarray | None  # xx yy zz yz xz xy
 
 
 class BatchedCalculator:

@@ -53,3 +53,5 @@ python -m pytest -q
 ```
 
 没有 GPU 或外部输入时，部分集成测试会跳过。首次运行请用自己的模型和表面完成单点检查。
+
+EquiformerV2 用户请在基础环境安装完成后，按[独立推理环境配置](docs/BACKENDS.md#eqv2)准备 FAIR-Chem 和可信模型。

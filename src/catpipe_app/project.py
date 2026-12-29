@@ -53,7 +53,7 @@ PERFORMANCE = {
 FIELDS = {
     "performance": dict.fromkeys(PERFORMANCE, int),
     "project": {"reactions": str, "output": str},
-    "calculator": {"backend": ("auto", "hpnn", "turbomace"), "model": str, "device": str, "batch_size": "batch",
+    "calculator": {"backend": ("auto", "hpnn", "turbomace", "eqv2"), "model": str, "device": str, "batch_size": "batch",
                    "d3_backend": ("auto", "fast", "reference"),
                    "dispersion": ("d3", "none"), "d3_damping": ("zero", "bj")},
     "surface": {"structure": str, "fixed_indices": "indices", "is_region": ("auto", "full"), "fix_bottom_fraction": "fraction", "carbon_vacancy": bool},
@@ -358,7 +358,7 @@ def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
                 for key in ("dissociate", "transfer", "diffuse", "migration"):
                     raw.pop(key, None)
                 raw["adsorption"] = adsorption_only
-        if model.suffix.lower() == ".tmace" and "dispersion" not in calc:
+        if (model.suffix.lower() == ".tmace" or calc.get("backend") == "eqv2") and "dispersion" not in calc:
             raw.setdefault("with_D3", False)
         plan = merge(raw, data)
         json.dumps(plan, allow_nan=False)
@@ -375,6 +375,8 @@ def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
         raise ValueError(f"Missing or empty calculator.model file: {model}")
     from catpipe_engine.backends import resolve_backend
     backend = resolve_backend(model, calc.get("backend", "auto"))
+    if backend == "eqv2" and plan.get("with_D3", True):
+        raise ValueError('eqv2 requires dispersion="none"')
     if plan.get("performance"):
         if backend != "turbomace":
             raise ValueError("[performance] requires TurboMACE")

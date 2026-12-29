@@ -178,7 +178,8 @@ def _solve(engine, batch, path, fixed, endpoints, width, capacity, stream, steps
                                            velocity, state, history, status)))
 
     with torch.jit.optimized_execution(False):
-        if idpp is not None:
+        # Keep IDPP outside the native graph after eqv2 inference-mode capture.
+        if idpp is not None and getattr(engine, "backend", None) != "eqv2":
             replays, seconds = run_graph(driver, step, reset, stream, status, 1, interval, steps+1)
         else:
             key = ("neb", paths, m, n, width, capacity, steps, delay, method, damping, spring,

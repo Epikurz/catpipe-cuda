@@ -1,4 +1,8 @@
-# 0.7.1 双后端
+# 0.8.0 计算后端
+
+[EquiformerV2 安装与配置](#eqv2)
+
+## HPNN 和 TurboMACE
 原生 D3 的外部参数配置见[安装说明](../INSTALL.md)。
 
 
@@ -77,3 +81,46 @@ d3_damping = "zero"
 - Python 通过 `create_engine("model.tmace", d3=True)` 启用。CLI 单项工具使用 `--d3 --d3-backend fast`，BJ 可追加 `--d3-damping bj`。GUI 和编号菜单沿用同一配置。
 - 使用 CC-D3 时，TurboMACE 模型内部色散关闭。单点、频率、CI-NEB、Dimer、双下坡和弛豫使用同一色散内核。固定晶胞 LBFGS 在每步约束投影前加入色散能和力，批次换入结构后刷新几何索引。弛豫适配使用 TurboMACE 0.1.1 的内部 evaluator 接口，升级依赖时需复测。搜索过程中跳过无需使用的应力。
 
+
+
+<a id="eqv2"></a>
+
+## Experimental EquiformerV2 OC20 31M
+
+Use the explicit TOML configuration below with a trusted FAIR-Chem
+eq2_31M_ec4_allmd.pt checkpoint. The generic .pt suffix remains ambiguous
+and does not activate this backend automatically.
+
+```toml
+[calculator]
+backend = "eqv2"
+model = "/path/to/eq2_31M_ec4_allmd.pt"
+device = "cuda:0"
+batch_size = 4
+dispersion = "none"
+```
+
+Install the following into an isolated overlay for a CUDA 12.8 CC environment
+with PyTorch 2.9.1, ASE, nvcc and the existing CC dependencies. Run from a
+dedicated process. The inference loader imports the legacy model modules
+without initializing the FAIR-Chem training framework.
+
+```bash
+python -m pip install --target=overlay --no-deps fairchem-core==1.10.0 torch-geometric==2.6.1 e3nn==0.5.6 opt_einsum_fx opt_einsum timm==0.9.16 einops lmdb numpy==1.26.4 torchvision==0.24.1
+python -m pip install --target=extra pyyaml aiohttp psutil huggingface-hub
+export PYTHONPATH="$PWD/src:$PWD/overlay:$PWD/extra"
+python -m catpipe_app check -c catpipe.toml --single-point
+python -m catpipe_app run -c catpipe.toml
+```
+
+The FP32 adapter supports fixed cells, direct forces, LBFGS, CI-NEB, Dimer,
+finite differences and reaction campaigns. Stress is unavailable. Use uniform
+periodic axes within a batch, one calculator per process and no additional
+D3. The CUDA graph is shape-specific. The batch limit also applies to internal
+image and displacement batches. Predictions are in the OC20 energy convention.
+Compare barriers within one composition and cell. For exploratory searches
+set search.energy_filter to "off" unless the separate slab and species energy
+references have been validated. Inspect imaginary modes and connectivity
+separately from optimizer convergence. No checkpoint is bundled.
+
+Use this overlay only for EqV2 processes. It shadows the base NumPy version. The prediction CLI writes NaN for unsupported stress components. Reference implementation and weights are available from [FAIR-Chem](https://github.com/FAIR-Chem/fairchem).

@@ -73,3 +73,6 @@ venv/
 *.psf
 *.swp
 .DS_Store
+
+/overlay/
+/extra/

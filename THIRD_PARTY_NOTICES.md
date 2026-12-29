@@ -25,3 +25,15 @@ The native extension links the nanobind runtime at build time. The [nanobind lic
 ## External components
 
 Python, BLAS, CUDA and build dependencies are obtained separately. Their terms apply to their respective components. See [pyproject.toml](pyproject.toml) and [installation instructions](INSTALL.md). Users supply their own trained models. The ideal bcc Fe(100) example was generated with ASE.
+
+## EquiformerV2 and FAIR-Chem
+
+The optional OC20 inference adapter uses the EquiformerV2 implementation
+distributed by FAIR-Chem 1.10.0. See the [EquiformerV2 MIT notice](src/catpipe_engine/eqv2/LICENSE)
+and [FAIR-Chem](https://github.com/FAIR-Chem/fairchem). The periodic-neighbor
+and rotation routines follow the upstream conventions. FAIR-Chem, e3nn,
+model weights and datasets are external and subject to their respective terms.
+
+Copyright (c) Meta, Inc. and its affiliates.
+The MIT permission and warranty terms reproduced in the linked MIT notice
+also apply to material derived from FAIR-Chem.

@@ -1,13 +1,17 @@
 """Select a resident calculator without loading the native core at startup."""
 from pathlib import Path
 
-BACKENDS = ("auto", "hpnn", "turbomace")
+BACKENDS = ("auto", "hpnn", "turbomace", "eqv2")
 
 
 def resolve_backend(model, backend="auto"):
     if backend not in BACKENDS:
         raise ValueError(f"Unknown calculator backend {backend!r}")
     suffix = Path(model).suffix.lower()
+    if backend == "eqv2":
+        if suffix != ".pt":
+            raise ValueError("Use a .pt checkpoint for eqv2")
+        return backend
     if suffix == ".model":
         raise ValueError("Convert a trusted MACE checkpoint first: turbomace-export input.model -o input.tmace")
     detected = "turbomace" if suffix == ".tmace" else "hpnn"
@@ -28,6 +32,9 @@ def create_engine(model, *, backend="auto", device="cuda:0", batch_size=8, d3=Fa
     validate_stage(kind, stage)
     if kind == "turbomace" and stage == "search" and not str(device).startswith("cuda"):
         raise ValueError("TurboMACE TS search requires CUDA")
+    if kind == "eqv2":
+        from .eqv2 import EqV2Engine
+        return EqV2Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
     if kind == "hpnn":
         if options.get("d3_backend") == "auto":
             options.pop("d3_backend")
@@ -46,7 +53,7 @@ def add_d3_backend(parser):
 def add_backend_args(parser):
     add_d3_backend(parser)
     parser.add_argument("--backend", choices=BACKENDS, default="auto",
-                        help="auto selects TurboMACE for .tmace and HPNN otherwise")
+                        help="auto selects TurboMACE for .tmace and HPNN otherwise. Select eqv2 explicitly for OC20 31M .pt")
 
 
 def cli_engine(args, parser, *, search=False):
@@ -58,10 +65,10 @@ def cli_engine(args, parser, *, search=False):
             options.update(d3_xc=args.d3_xc, d3_damping=args.d3_damping)
         if hasattr(args, "skin"):
             options.update(skin=args.skin, cuda_graph=not args.no_graph)
-        if kind == "turbomace":
+        if kind in ("eqv2", "turbomace"):
             tuning = ("harmonics", "radial", "message")
             if any(options[k] != parser.get_default(k) for k in tuning) or getattr(args, "no_graph", False):
-                parser.error("HPNN tuning flags are not supported for TurboMACE")
+                parser.error("HPNN tuning flags are not supported for this backend")
             options = {k: v for k, v in options.items() if k in ("skin", "d3_xc", "d3_damping", "d3_backend")}
         size = getattr(args, "batch_size", 8)
         if search and kind == "hpnn" and size == "auto":

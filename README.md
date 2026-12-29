@@ -1,8 +1,8 @@
 # CatPipe CUDA
 
-**Huabo Zhao** · 0.7.1 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+**Huabo Zhao** · 0.8.0 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
-CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。它支持 HPNN 和 TurboMACE 两种后端，通过命令行、编号菜单或本地图形工作台使用。
+CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 TurboMACE 可通过命令行、编号菜单或本地图形工作台使用。v0.8.0 新增实验性 [EquiformerV2 后端](docs/BACKENDS.md#eqv2)，通过 TOML 和 Python API 启用。
 
 ## 计算流程
 
@@ -57,6 +57,10 @@ verified_target = 3
 作者为 Huabo Zhao。使用本软件发表研究时，欢迎引用 [CITATION.cff](CITATION.cff)，并根据实际使用的方法引用模型、算法与第三方软件。
 
 CatPipe CUDA 原创部分采用 [Apache License 2.0](LICENSE)。内置 TurboMACE 推理核心与 LASP-D3 衍生组件保留各自的 MIT 许可。详见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。模型、原生 D3 参数表与用户输入的授权由各自提供者决定。
+
+## 0.8.0
+
+新增 EquiformerV2 OC20 31M All+MD 固定晶胞推理，支持批量弛豫、CI-NEB、Dimer、有限差分频率、Auto-TS 和双下坡。请显式设置 `backend = "eqv2"` 和 `dispersion = "none"`。模型和 FAIR-Chem 需另行准备。详见[安装与配置](docs/BACKENDS.md#eqv2)。
 
 ## 0.7.1
 

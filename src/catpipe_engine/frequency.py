@@ -114,6 +114,8 @@ def _batch_limit(atoms, width, evaluations, free_bytes, element_bytes=4):
 
 
 def _auto_batch(engine, structure, evaluations):
+    if getattr(engine, "backend", None) == "eqv2":
+        return min(evaluations, engine.batch_size)
     if getattr(engine, "backend", None) == "turbomace":
         if engine.device.type == "cpu":
             return 1

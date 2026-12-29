@@ -1,6 +1,6 @@
 # CatPipe CUDA 图形工作台
 
-[0.7.1 双后端使用说明](BACKENDS.md) · HPNN 沿用原流程。TurboMACE 支持 GPU 张量、D3、单点、固定晶胞弛豫、吸附、反应能筛选、频率、CI-NEB、Dimer、Auto-TS 和双下坡验证。
+[0.8.0 后端使用说明](BACKENDS.md) · HPNN 沿用原流程。TurboMACE 支持 GPU 张量、D3、单点、固定晶胞弛豫、吸附、反应能筛选、频率、CI-NEB、Dimer、Auto-TS 和双下坡验证。
 
 安装带 arc 依赖的版本。工作台使用本机 ASE 的 Jmol 色表、共价半径与晶格转换，页面和脚本随 wheel 提供。
 

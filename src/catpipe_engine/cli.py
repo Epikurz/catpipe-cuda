@@ -40,7 +40,7 @@ def main():
     with args.output.open("xb") as stream:
         np.savez(stream, energy=np.array([r.energy for r in results]),
                  forces=np.concatenate([r.forces for r in results]), offsets=offsets,
-                 stress=np.stack([r.stress for r in results]))
+                 stress=np.stack([r.stress if r.stress is not None else np.full(6, np.nan) for r in results]))
     print(f"{len(results)} frames written to {args.output}")
 
 

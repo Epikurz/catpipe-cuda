@@ -104,7 +104,7 @@ def run_graph(driver, step, reset, stream, status, tasks, interval, limit):
 
 def solve_cached(engine, controls, driver, step, reset, stream, status, tasks, interval,
                  limit, inputs, outputs):
-    if engine.backend == "turbomace":
+    if engine.backend in ("turbomace","eqv2"):
         # Dynamic edges and D3 cannot be captured. Keep native solver state
         # on CUDA and stop before another potentially expensive force call.
         reset()
