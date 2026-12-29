@@ -1,0 +1,4 @@
+/models/
+/runs/
+!/cases/*/surface.vasp
+!/cases/*/reactions.json

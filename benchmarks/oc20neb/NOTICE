@@ -1,0 +1,5 @@
+CatPipe CUDA OC20NEB test suite
+Copyright 2026 Huabo Zhao
+Original scripts distributed under Apache-2.0. The data derived from OC20NEB
+are attributed to Wander et al. under CC BY 4.0. See README.md for provenance,
+modifications and upstream model terms. No model weights are included.

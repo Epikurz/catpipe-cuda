@@ -46,3 +46,13 @@ by Wander et al., [CatTSunami](https://arxiv.org/abs/2405.02078),
 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 [Source records and modifications](docs/OC20_ADS.md) identify the selected
 endpoints, periodic unwrapping, translation and extracted bond graphs.
+
+## OC20NEB search examples
+
+The 14 slab inputs and DFT path values in [the dual-backend benchmark](benchmarks/oc20neb/README.md)
+are adapted from [OC20NEB](https://facebookresearch.github.io/fairchem/oc20neb/),
+Wander et al., [CatTSunami](https://arxiv.org/abs/2405.02078), under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The benchmark lists source trajectories, modifications and energy references.
+The externally downloaded MatPES-PBE and EquiformerV2 weights are not part of
+this distribution. See the benchmark for upstream terms.

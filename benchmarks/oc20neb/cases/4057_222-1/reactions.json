@@ -1,0 +1,9 @@
+{
+  "dissociate": [
+    {
+      "is_name": "NH2",
+      "fs_name1": "H",
+      "fs_name2": "NH"
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+{
+  "9943_100-1": {
+    "file": "dissociation_ood_318_9943_2_100-1_neb1.0.traj",
+    "slab": "Al32Fe16Rh16",
+    "reaction": "*CH -> *C + *H",
+    "natoms": "64",
+    "fixed": "48",
+    "set": "paired"
+  },
+  "11043_111-2": {
+    "file": "dissociation_id_561_11043_46_111-2_neb1.0.traj",
+    "slab": "Co6Ni6Zr24",
+    "reaction": "*NH -> *N + *H",
+    "natoms": "36",
+    "fixed": "27",
+    "set": "paired"
+  },
+  "4057_222-1": {
+    "file": "dissociation_ood_417_4057_50_222-1_neb1.0.traj",
+    "slab": "Al20Fe20Rh40",
+    "reaction": "*NH2 -> *NH + *H",
+    "natoms": "80",
+    "fixed": "60",
+    "set": "paired"
+  },
+  "1944_222-1": {
+    "file": "dissociation_id_81_1944_46_222-1_neb1.0.traj",
+    "slab": "Hg20Ti60",
+    "reaction": "*NH -> *N + *H",
+    "natoms": "80",
+    "fixed": "54",
+    "set": "paired"
+  },
+  "1173_100-1": {
+    "file": "transfer_ood_208_1173_7_100-1_neb1.0.traj",
+    "slab": "Ni54Zn18",
+    "reaction": "*N + *CH2 -> *NH + *CH",
+    "natoms": "72",
+    "fixed": "36",
+    "set": "paired"
+  },
+  "289_100-0": {
+    "file": "dissociation_id_658_289_32_100-0_neb1.0.traj",
+    "slab": "Co27Pt27",
+    "reaction": "CH2*CO -> *CO + *CH2",
+    "natoms": "54",
+    "fixed": "36",
+    "set": "paired"
+  },
+  "5479_111-1": {
+    "file": "dissociation_id_303_5479_1_111-1_neb1.0.traj",
+    "slab": "Co24Ga12Mn12",
+    "reaction": "*CO -> *C + *O",
+    "natoms": "48",
+    "fixed": "36",
+    "set": "extra"
+  },
+  "1820_111-0": {
+    "file": "dissociation_ood_467_1820_8_111-0_neb1.0.traj",
+    "slab": "As24V12",
+    "reaction": "*CH3 -> *CH2 + *H",
+    "natoms": "36",
+    "fixed": "24",
+    "set": "extra"
+  },
+  "11099_100-0": {
+    "file": "dissociation_id_293_11099_47_100-0_neb1.0.traj",
+    "slab": "As6Pt30Tl6",
+    "reaction": "*NO -> *N + *O",
+    "natoms": "42",
+    "fixed": "30",
+    "set": "extra"
+  },
+  "720_100-0": {
+    "file": "dissociation_ood_53_720_0_100-0_neb1.0.traj",
+    "slab": "As16Sn16",
+    "reaction": "*OH -> *O + *H",
+    "natoms": "32",
+    "fixed": "24",
+    "set": "extra"
+  },
+  "6971_111-1": {
+    "file": "dissociation_id_396_6971_5_111-1_neb1.0.traj",
+    "slab": "Ge16Hf16V16",
+    "reaction": "*CHO -> *CO + *H",
+    "natoms": "48",
+    "fixed": "34",
+    "set": "extra"
+  },
+  "2720_100-0": {
+    "file": "transfer_id_140_2720_7_100-0_neb1.0.traj",
+    "slab": "Au24Sc12",
+    "reaction": "*N + *CH2 -> *NH + *CH",
+    "natoms": "36",
+    "fixed": "18",
+    "set": "extra"
+  },
+  "7600_211-2": {
+    "file": "transfer_id_129_7600_1_211-2_neb1.0.traj",
+    "slab": "Mn10Si10Y10",
+    "reaction": "*OH + *CH -> *O + *CH2",
+    "natoms": "30",
+    "fixed": "20",
+    "set": "extra"
+  },
+  "11318_000-0": {
+    "file": "transfer_id_556_11318_6_000-0_neb1.0.traj",
+    "slab": "Fe16Ge16Ni16",
+    "reaction": "*COH + *CH -> *CO + *CH2",
+    "natoms": "48",
+    "fixed": "36",
+    "set": "extra"
+  }
+}

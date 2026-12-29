@@ -4,6 +4,10 @@
 
 CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 TurboMACE 可通过命令行、编号菜单或本地图形工作台使用。v0.8.0 新增实验性 [EquiformerV2 后端](docs/BACKENDS.md#eqv2)，通过 TOML 和 Python API 启用。
 
+## [OC20NEB 双后端测试包](benchmarks/oc20neb/README.md)
+
+从公开裸表面和反应式出发，在 **EquiformerV2** 与 **TurboMACE + MatPES-PBE** 上独立搜索。包含 6 个对照例和 8 个扩展示例、[权重下载与校验](benchmarks/oc20neb/README.md#setup-and-weights)、[实测结果](benchmarks/oc20neb/reference.csv)和[原始 DFT 路径对照图](benchmarks/oc20neb/profiles.png)。6 个对照例按已有 EquiformerV2 Verified 结果选取，不能据此推断整个数据集的命中率。公开轨迹的中间图有能量和力，本组端点缺少能量，图中相对能量不能直接当作 DFT 能垒。
+
 ## 0.8.1
 
 - [OC20NEB 吸附物库](docs/OC20_ADS.md) 新增 25 个片段，H–H 键识别上限调整为 0.80 Å。
@@ -22,7 +26,7 @@ CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 Turbo
 
 ## 快速开始
 
-按 [安装说明](INSTALL.md) 准备环境。安装时从随仓库提供的 TurboMACE 0.1.1 源码编译私有推理模块。无需另装 TurboMACE 或其 CUDA wheel。请自行提供适用的可信模型。仓库包含吸附物库、成键图、反应模板以及一个理想 bcc Fe(100) 2×2 示例。模型和计算结果不随包提供。原生 D3 还需要外部参数表，具体选择应与模型的训练参考一致。
+按 [安装说明](INSTALL.md) 准备环境。安装时从随仓库提供的 TurboMACE 0.1.1 源码编译私有推理模块。无需另装 TurboMACE 或其 CUDA wheel。请自行提供适用的可信模型。仓库包含吸附物库、成键图、反应模板以及一个理想 bcc Fe(100) 2×2 示例。模型权重不随包提供。原生 D3 还需要外部参数表，具体选择应与模型的训练参考一致。
 
 启动图形工作台或编号菜单。
 
