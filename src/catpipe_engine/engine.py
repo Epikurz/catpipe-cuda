@@ -7,8 +7,6 @@ from functools import cached_property
 
 import numpy as np
 import torch
-import torch_cluster  # noqa: F401 -- register radius
-import torch_scatter  # noqa: F401 -- register TorchScript operators
 
 from ._chem import ADS, GRAPH
 from .network import Runner
@@ -267,7 +265,7 @@ class Engine(BatchedCalculator):
                 edges, vectors = layout.geometry(pos, wrapped)
                 values = self.runner(layout.z, layout.frame, edges, vectors, layout.volumes)
             if self.dispersion:
-                correction = self.dispersion(layout, wrapped)
+                correction = self.dispersion(layout, pos)
                 values = correction if d3_only else tuple(x+y for x,y in zip(values, correction))
             elif self.runner.capture:
                 values = tuple(x.clone() for x in values)

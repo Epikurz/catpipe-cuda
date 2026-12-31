@@ -124,7 +124,7 @@ def _solve(engine, batch, path, fixed, endpoints, width, capacity, stream, steps
            spring, fmax, dt, dtmax, maxstep, interval, method, damping, *, idpp=None, refine_every=0, spacing=0.):
     dev = engine.solver_device
     capability = torch.cuda.get_device_capability(dev)
-    driver, kernels = libraries(capability)
+    driver, kernels = libraries(capability, graph=engine.backend != "dpa3")
     lib = neb_library(capability)
     paths = len(path) if path.ndim == 4 else 1
     m, n = path.shape[-3]-2, path.shape[-2]
@@ -179,7 +179,7 @@ def _solve(engine, batch, path, fixed, endpoints, width, capacity, stream, steps
 
     with torch.jit.optimized_execution(False):
         # Keep IDPP outside the native graph after eqv2 inference-mode capture.
-        if idpp is not None and getattr(engine, "backend", None) != "eqv2":
+        if idpp is not None and getattr(engine, "backend", None) not in ("eqv2","dpa3"):
             replays, seconds = run_graph(driver, step, reset, stream, status, 1, interval, steps+1)
         else:
             key = ("neb", paths, m, n, width, capacity, steps, delay, method, damping, spring,

@@ -34,25 +34,27 @@ def _compile(source, command, compiler):
 
 
 @lru_cache(None)
-def libraries(capability):
+def libraries(capability, *, graph=True):
     nvcc = shutil.which("nvcc")
     if not nvcc:
         raise RuntimeError("GPU relaxation needs nvcc and a C++17 compiler on PATH")
-    cuda = Path(nvcc).resolve().parents[1]
-    torch_dir = Path(torch.__file__).parent
-    abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
-    driver = _compile("driver.cpp", [
-        "-fPIC", f"-D_GLIBCXX_USE_CXX11_ABI={abi}", f"-I{torch_dir}/include",
-        f"-I{cuda}/include", f"-L{torch_dir}/lib", "-ltorch_cuda", "-lc10",
-        f"-L{cuda}/lib64", "-lcudart"], os.getenv("CXX", "g++"))
     major, minor = capability
     kernels = _compile("lbfgs.cu", ["-Xcompiler=-fPIC", f"-arch=sm_{major}{minor}"], nvcc)
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
-    driver.begin_graph.argtypes = [ct.POINTER(p)]
-    driver.end_graph.argtypes = driver.release_graph.argtypes = [p]
-    driver.solve.argtypes = [p,p,p,i,i,i,ct.POINTER(i)]
-    for fn in (driver.begin_graph, driver.end_graph, driver.release_graph, driver.solve):
-        fn.restype = ct.c_char_p
+    driver = None
+    if graph:
+        cuda = Path(nvcc).resolve().parents[1]
+        torch_dir = Path(torch.__file__).parent
+        abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
+        driver = _compile("driver.cpp", [
+            "-fPIC", f"-D_GLIBCXX_USE_CXX11_ABI={abi}", f"-I{torch_dir}/include",
+            f"-I{cuda}/include", f"-L{torch_dir}/lib", "-ltorch_cuda", "-lc10",
+            f"-L{cuda}/lib64", "-lcudart"], os.getenv("CXX", "g++"))
+        driver.begin_graph.argtypes = [ct.POINTER(p)]
+        driver.end_graph.argtypes = driver.release_graph.argtypes = [p]
+        driver.solve.argtypes = [p,p,p,i,i,i,ct.POINTER(i)]
+        for fn in (driver.begin_graph, driver.end_graph, driver.release_graph, driver.solve):
+            fn.restype = ct.c_char_p
     kernels.build_opt_edges.argtypes = kernels.build_edges.argtypes = [p,i,i,i,i,f] + [p]*6
     kernels.update.argtypes = [p]+[i]*6+[f]*3+[p]*21
     return driver, kernels
@@ -104,7 +106,7 @@ def run_graph(driver, step, reset, stream, status, tasks, interval, limit):
 
 def solve_cached(engine, controls, driver, step, reset, stream, status, tasks, interval,
                  limit, inputs, outputs):
-    if engine.backend in ("turbomace","eqv2"):
+    if engine.backend in ("turbomace","eqv2","dpa3"):
         # Dynamic edges and D3 cannot be captured. Keep native solver state
         # on CUDA and stop before another potentially expensive force call.
         reset()

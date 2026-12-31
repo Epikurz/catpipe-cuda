@@ -114,7 +114,7 @@ def _transfer_seed(band, reaction, max_shift):
     return min(candidates, key=lambda x:x[0], default=None)
 
 
-def _search(engine, initial, final, *, config, reaction, site_root=None, segment_reactions=None,
+def _search(engine, initial, final, *, config, reaction, particle_rules=None, site_root=None, segment_reactions=None,
             fixed_indices=(), active_indices=None, fix_below=None, max_height_to_fix=None,
             fix_mode=None, n_images=None, spacing=.55, min_images=3, max_images=9,
             dynamic=True, refine_every=15, split_peaks=True, prominence=.05,
@@ -178,7 +178,7 @@ def _search(engine, initial, final, *, config, reaction, site_root=None, segment
     _,path,fixed = _band(initial,final,1,fixed_indices,active_indices,True,height)
     active = np.flatnonzero(~fixed)
     ends = [_result_structure(initial,x,fixed) for x in path[[0,-1]]]
-    rules = run("rules",CatPipeRules,initial,final,config,reaction,site_root=site_root,
+    rules = particle_rules or run("rules",CatPipeRules,initial,final,config,reaction,site_root=site_root,
                 mass_weighted_screen=mass_weighted_screen)
     if not np.isin(rules.ids,active).all():
         raise ValueError("Reaction atoms must be mobile")
@@ -485,7 +485,8 @@ def _refine(engine,r,rules,active,*,strategy,handoff_fmax,dimer_steps,dimer_fmax
         info.update(connectivity=c.status,distances=c.distances)
         if check_species:
             from .verification import verify_dissociation
-            info["verification"] = run("verify_species",verify_dissociation,c,rules,d.energy)
+            verify_fn = getattr(rules, "verify", verify_dissociation)
+            info["verification"] = run("verify_species",verify_fn,c,rules,d.energy)
         if connect and not c.connected:
             return finish("connectivity_failed")
     if info["final"].get("mass_assisted"):

@@ -29,9 +29,13 @@ def signature(engine, slab, plan):
     stamp = dict(schema=2, plan=plan, model=digest(engine.model_path), slab=digest(slab),
                  ads=digest(ADS), graph=digest(GRAPH),
                  dispersion=[d3.xc, d3.damping, d3.backend] if d3 is not None else None)
+    if d3 is not None and d3.backend in ("fast", "reference", "cc-d3-fast", "cc-d3-reference"):
+        stamp["cc_d3_revision"] = "standard-cn-v1"
     # Preserve the exact signature of existing campaigns, including old HPNN runs.
     if getattr(engine, "backend", None) == "hpnn2":
         stamp["backend"] = "hpnn2"
+    if getattr(engine, "backend", None) == "dpa3":
+        stamp.update(backend="dpa3", dpa3_head=engine.head)
     return stamp
 
 

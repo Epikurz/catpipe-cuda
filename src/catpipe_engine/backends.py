@@ -2,16 +2,16 @@
 from pathlib import Path
 
 HPNN_BACKENDS = ("hpnn", "hpnn2")
-BACKENDS = ("auto", *HPNN_BACKENDS, "turbomace", "eqv2")
+BACKENDS = ("auto", *HPNN_BACKENDS, "dpa3", "turbomace", "eqv2")
 
 
 def resolve_backend(model, backend="auto"):
     if backend not in BACKENDS:
         raise ValueError(f"Unknown calculator backend {backend!r}")
     suffix = Path(model).suffix.lower()
-    if backend == "eqv2":
+    if backend in ("eqv2", "dpa3"):
         if suffix != ".pt":
-            raise ValueError("Use a .pt checkpoint for eqv2")
+            raise ValueError(f"Use a .pt checkpoint for {backend}")
         return backend
     if suffix == ".model":
         raise ValueError("Convert a trusted MACE checkpoint first: turbomace-export input.model -o input.tmace")
@@ -37,6 +37,9 @@ def create_engine(model, *, backend="auto", device="cuda:0", batch_size=8, d3=Fa
     validate_stage(kind, stage)
     if kind == "turbomace" and stage == "search" and not str(device).startswith("cuda"):
         raise ValueError("TurboMACE TS search requires CUDA")
+    if kind == "dpa3":
+        from .dpa3 import DPA3Engine
+        return DPA3Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
     if kind == "eqv2":
         from .eqv2 import EqV2Engine
         return EqV2Engine(model, device=device, batch_size=batch_size, d3=d3, **options)
@@ -60,7 +63,7 @@ def add_d3_backend(parser):
 def add_backend_args(parser):
     add_d3_backend(parser)
     parser.add_argument("--backend", choices=BACKENDS, default="auto",
-                        help="auto selects hpnn for .pth and turbomace for .tmace. Select hpnn2 for CUDA spline or eqv2 for OC20 .pt")
+                        help="auto selects hpnn for .pth and turbomace for .tmace. Select hpnn2 for CUDA spline or eqv2 or dpa3 for .pt")
 
 
 def cli_engine(args, parser, *, search=False):
@@ -72,7 +75,7 @@ def cli_engine(args, parser, *, search=False):
             options.update(d3_xc=args.d3_xc, d3_damping=args.d3_damping)
         if hasattr(args, "skin"):
             options.update(skin=args.skin, cuda_graph=not args.no_graph)
-        if kind in ("eqv2", "turbomace"):
+        if kind in ("eqv2", "turbomace", "dpa3"):
             tuning = ("harmonics", "radial", "message")
             if any(options[k] != parser.get_default(k) for k in tuning) or getattr(args, "no_graph", False):
                 parser.error("HPNN tuning flags are not supported for this backend")

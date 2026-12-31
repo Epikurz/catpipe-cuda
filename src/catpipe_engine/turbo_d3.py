@@ -16,7 +16,7 @@ class PackedD3:
                 z.shape != (int(counts.sum()),) or len(z) >= 2**31 or
                 z.dtype.kind not in 'iu' or z.min() < 1 or z.max() > 94):
             raise ValueError("CC-D3 requires valid atom counts and atomic numbers 1–94")
-        cells = np.asarray(cells, dtype=np.float32).astype(np.float64)
+        cells = np.asarray(cells, dtype=np.float64)
         if (cells.shape != (len(counts), 3, 3) or not np.isfinite(cells).all()
                 or not np.all(pbc) or not (np.linalg.det(cells) > 1e-10).all()):
             raise ValueError("CC-D3 needs full 3D PBC and right-handed cells")
@@ -24,20 +24,18 @@ class PackedD3:
         self.ptr = torch.tensor(np.r_[0, counts.cumsum()], device=dev)
         self.frame = torch.tensor(np.repeat(np.arange(len(counts)), counts), device=dev)
         self.z = torch.tensor(z, device=dev, dtype=torch.long).contiguous()
-        self.cell = torch.tensor(cells, device=dev, dtype=torch.float32).contiguous()
+        self.cell = torch.tensor(cells, device=dev, dtype=torch.float64).contiguous()
         inv = np.linalg.inv(cells)
-        self.inv = torch.tensor(inv, device=dev, dtype=torch.float32)
+        self.inv = torch.tensor(inv, device=dev, dtype=torch.float64)
         bias = 2 * np.floor(CUTOFF * np.linalg.norm(inv, axis=1)) + 3
         self.bias = torch.tensor(bias, device=dev, dtype=torch.long).contiguous()
 
     def __call__(self, positions, stress):
         if positions.shape != (len(self.z), 3) or positions.device != self.cell.device:
             raise ValueError("D3 positions do not match the packed batch")
-        xyz = positions.float()
-        shifts = torch.bmm(xyz[:, None], self.inv[self.frame]).floor()
-        wrapped = xyz - torch.bmm(shifts, self.cell[self.frame]).squeeze(1)
-        with torch.cuda.device(xyz.device):
-            return self.kernel(self, wrapped, with_stress=stress)
+        # CUDA wraps coordinates in double precision before computing CN.
+        with torch.cuda.device(positions.device):
+            return self.kernel(self, positions, with_stress=stress)
 
 
 class RelaxModel:
@@ -52,7 +50,7 @@ class RelaxModel:
         return getattr(self.model, key)
 
     def _batched_evaluator(self, structures, r_list, stats, *, fixed_cell=False):
-        from catpipe_turbomace._evaluation import BatchedEvaluator
+        from turbomace._evaluation import BatchedEvaluator
         kernel = self.kernel
         guard = self.guard
 

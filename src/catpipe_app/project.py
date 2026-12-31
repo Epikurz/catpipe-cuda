@@ -53,7 +53,8 @@ PERFORMANCE = {
 FIELDS = {
     "performance": dict.fromkeys(PERFORMANCE, int),
     "project": {"reactions": str, "output": str},
-    "calculator": {"backend": ("auto", "hpnn", "hpnn2", "turbomace", "eqv2"), "model": str, "device": str, "batch_size": "batch",
+    "calculator": {"backend": ("auto", "hpnn", "hpnn2", "turbomace", "eqv2", "dpa3"), "model": str, "device": str, "batch_size": "batch",
+                   "dpa3_head": str,
                    "d3_backend": ("auto", "fast", "reference", "turbomace"),
                    "dispersion": ("d3", "none"), "d3_damping": ("zero", "bj")},
     "surface": {"structure": str, "fixed_indices": "indices", "is_region": ("auto", "full"), "fix_bottom_fraction": "fraction", "carbon_vacancy": bool},
@@ -77,6 +78,7 @@ FIELDS = {
 
 LABELS = {
     **PERFORMANCE,
+    "dpa3_head": "DPA3 任务头（默认 FT2DP，公开 DPA-3.1-3M 可选 OC20M、OC22）",
     "d3_backend": "CC-D3 实现（CUDA 默认 fast）",
     "d3_damping": "D3 阻尼（默认 zero）",
     "backend": "计算后端（.pth 默认 hpnn，hpnn2 启用 CUDA 样条插值）",
@@ -330,6 +332,7 @@ class Project:
     backend: str = "hpnn"
     d3_damping: str = "zero"
     d3_backend: str = "auto"
+    dpa3_head: str = "FT2DP"
 
 
 def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
@@ -358,7 +361,7 @@ def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
                 for key in ("dissociate", "transfer", "diffuse", "migration"):
                     raw.pop(key, None)
                 raw["adsorption"] = adsorption_only
-        if (model.suffix.lower() == ".tmace" or calc.get("backend") == "eqv2") and "dispersion" not in calc:
+        if (model.suffix.lower() == ".tmace" or calc.get("backend") in ("eqv2","dpa3")) and "dispersion" not in calc:
             raw.setdefault("with_D3", False)
         plan = merge(raw, data)
         json.dumps(plan, allow_nan=False)
@@ -375,22 +378,29 @@ def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
         raise ValueError(f"Missing or empty calculator.model file: {model}")
     from catpipe_engine.backends import resolve_backend
     backend = resolve_backend(model, calc.get("backend", "auto"))
-    if backend == "eqv2" and plan.get("with_D3", True):
-        raise ValueError('eqv2 requires dispersion="none"')
+    if "dpa3_head" in calc and (backend != "dpa3" or not calc["dpa3_head"].strip()):
+        raise ValueError("dpa3_head requires a DPA3 model and a nonempty head name")
+    if backend in ("eqv2","dpa3") and plan.get("with_D3", True):
+        raise ValueError(f'{backend} requires dispersion="none"')
     if plan.get("performance"):
         if backend != "turbomace":
             raise ValueError("[performance] requires TurboMACE")
         for key, value in plan["performance"].items():
             if key not in PERFORMANCE or type(value) is not int or not 1 <= value <= 4096:
                 raise ValueError(f"Invalid performance.{key}")
+    if backend in ("hpnn", "hpnn2") and calc.get("d3_backend") == "turbomace":
+        raise ValueError("turbomace D3 requires a .tmace model")
     return Project(model, slab, output_path(path, data), device, calc.get("batch_size", 8),
-                   plan, atoms, species, tasks, backend, calc.get("d3_damping", "zero"), calc.get("d3_backend", "auto"))
+                   plan, atoms, species, tasks, backend, calc.get("d3_damping", "zero"), calc.get("d3_backend", "auto"),
+                   calc.get("dpa3_head", "FT2DP"))
 
 
 def campaign_engine(p, stage):
     from catpipe_engine.backends import create_engine
     batch = p.batch_size
     options = {}
+    if p.backend == "dpa3":
+        options["head"] = p.dpa3_head
     if p.backend in ("hpnn", "hpnn2"):
         options["solver_cache_size"] = 1
         if batch == "auto":

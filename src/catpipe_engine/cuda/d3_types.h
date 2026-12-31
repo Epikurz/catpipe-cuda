@@ -79,7 +79,8 @@ typedef struct device_data {
                                   // calculation
     functional_params_t functional_params; // parameters for the functional
     // some intermediate variables, not initialized but used during computation
-    real_t *coordination_numbers; // array of coordination numbers, length:
+    double *weights;
+    double *coordination_numbers; // array of coordination numbers, length:
                                   // num_atoms.
     uint16_t status; // status of the calculation process, 0:normal, 0b01: neighbor list overflow detected
     real_t *dCN_dr; // dCN/dr for each atom, length: num_atoms*3 (x, y and z).

@@ -14,6 +14,8 @@ def radius_edges(x, y, ptr_x, ptr_y, cutoff, limit):
 
 
 def load_model(path, device):
+    import torch_cluster  # noqa: F401 -- register HPNN operators
+    import torch_scatter  # noqa: F401
     try:
         return torch.jit.load(str(path), map_location=device).eval()
     except RuntimeError as exc:

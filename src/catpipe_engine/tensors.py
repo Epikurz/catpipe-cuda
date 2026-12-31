@@ -82,6 +82,10 @@ class _Layout:
         inv = torch.linalg.inv(self.cell.double())
         norms = inv.norm(dim=1)
         self.bias = (2 * torch.floor(CUTOFF * norms).long() + 3).contiguous()
+        if engine.dispersion:
+            self.d3_cell = torch.as_tensor(cells, device=dev, dtype=torch.float64).detach().clone().contiguous()
+            self.d3_inv = torch.linalg.inv(self.d3_cell).contiguous()
+            self.bias = (2 * torch.floor(CUTOFF * self.d3_inv.norm(dim=1)).long() + 3).contiguous()
         self.inv = inv.to(weight.dtype)
         self.radius = float(engine.model.cutoff) + engine.skin
         repeats = (torch.ceil(self.radius * norms).long() * self.pbc).tolist()

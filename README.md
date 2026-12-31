@@ -1,6 +1,10 @@
 # CatPipe CUDA
 
-**Huabo Zhao** · 0.8.1 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+**Huabo Zhao** · 0.8.2 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+## [v0.8.2 更新与升级说明](docs/RELEASE-0.8.2.md)
+
+修复 Fast-D3 与 HPNN 算子注册，新增 [DPA3](docs/DPA3.md) 和 [团簇反应搜索](docs/CLUSTER_REACTIONS.md) 实验入口。旧版 D3 结果建议在新目录复算。
 
 CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 TurboMACE 可通过命令行、编号菜单或本地图形工作台使用。v0.8.0 新增实验性 [EquiformerV2 后端](docs/BACKENDS.md#eqv2)，通过 TOML 和 Python API 启用。
 

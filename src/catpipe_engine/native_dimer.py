@@ -14,7 +14,7 @@ def _solve(engine, batch, initial, modes, fixed, slots, memory, steps, rot_max,
            controls, width, interval, stream):
     dev = initial.device
     capability = torch.cuda.get_device_capability(dev)
-    driver, kernels = libraries(capability)
+    driver, kernels = libraries(capability, graph=engine.backend != "dpa3")
     lib = dimer_library(capability)
     tasks, n = initial.shape[:2]
     size = slots*n

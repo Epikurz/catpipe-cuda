@@ -13,9 +13,7 @@ import torch
 _SOURCE = Path(__file__).with_name("cuda")
 _XC = ("pbe", "pbe0", "b3lyp", "blyp", "bp86", "revpbe")
 _DAMPING = ("zero", "bj")
-_BOHR = 0.52917726
-_HARTREE = 27.211396641308
-CUTOFF = 46.4758 * _BOHR
+CUTOFF = 46.4758 * 0.52917726  # Preserve the original radius in Angstrom
 
 
 def _library(device, backend="reference"):
@@ -48,7 +46,7 @@ def _build(capability, backend):
     lib = ct.CDLL(str(target))
     lib.workspace_bytes.argtypes = [ct.c_int, ct.c_int]
     lib.workspace_bytes.restype = ct.c_size_t
-    lib.batch_d3.argtypes = [ct.c_void_p] + [ct.c_int]*4 + [ct.c_void_p]*12
+    lib.batch_d3.argtypes = [ct.c_void_p] + [ct.c_int]*4 + [ct.c_void_p]*15
     lib.batch_d3.restype = ct.c_int
     return lib
 
@@ -81,18 +79,19 @@ class Dispersion:
         n, b = positions.size(0), layout.cell.size(0)
         dev = self.table.device
         space = torch.empty(self.lib.workspace_bytes(n, b), device=dev, dtype=torch.uint8)
-        work = torch.zeros(5*n, device=dev, dtype=torch.float32)
-        energy = work.new_zeros(n)
-        forces = work.new_zeros(n, 3)
-        stress = work.new_zeros(b, 3, 3) if with_stress else None
+        work = torch.empty(23*n, device=dev, dtype=torch.float32)
+        energy = work.new_empty(n)
+        forces = work.new_empty(n, 3)
+        stress = work.new_empty(b, 3, 3) if with_stress else None
+        total = torch.empty(b, device=dev, dtype=torch.float64)
+        wrapped = total.new_empty(n, 3)
+        cell = layout.d3_cell if hasattr(layout, "d3_cell") else layout.cell
+        inv = layout.d3_inv if hasattr(layout, "d3_inv") else layout.inv
         arrays = (space, self.table, work, layout.ptr, layout.frame, layout.z,
-                  positions.float().contiguous(), layout.cell.float().contiguous(),
-                  layout.bias, energy, forces, stress)
+                  positions.double().contiguous(), cell.double().contiguous(),
+                  layout.bias, energy, forces, stress, inv.double().contiguous(), wrapped, total)
         code = self.lib.batch_d3(torch.cuda.current_stream(dev).cuda_stream, n, b,
                                  self.xc, self.damping, *(a.data_ptr() if a is not None else None for a in arrays))
         if code:
             raise RuntimeError(f"CUDA D3 kernel launch failed ({code})")
-        total = energy.new_zeros(b, dtype=torch.float64)
-        total.index_add_(0, layout.frame, energy.double())
-        return (-_HARTREE * total, forces * (_HARTREE / _BOHR),
-                None if stress is None else stress * (_HARTREE / _BOHR**3))
+        return total, forces, stress

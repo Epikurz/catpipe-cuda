@@ -10,7 +10,7 @@ from . import records, library_cli
 from . import __version__, doctor, project, status
 
 TOOLS = {
-    "predict": "cli", "relax": "relax_cli", "opt": "catpipe_cli", "freq": "freq_cli",
+    "cluster": "cluster_cli", "predict": "cli", "relax": "relax_cli", "opt": "catpipe_cli", "freq": "freq_cli",
     "dimer": "dimer_cli", "neb": "neb_cli", "connect": "connectivity_cli",
     "auto-ts": "auto_ts_cli", "replay": "pair_archive", "dissociate": "workflow_cli",
     "network": "campaign", "pipeline": "pipeline", "tools": "catpipe_tools.__main__",
@@ -34,7 +34,8 @@ def single_point(p):
     import numpy as np
     from catpipe_engine.backends import create_engine
 
-    engine = create_engine(p.model, backend=p.backend, device=p.device, batch_size=1,
+    options = {"head": p.dpa3_head} if p.backend == "dpa3" else {}
+    engine = create_engine(p.model, backend=p.backend, device=p.device, batch_size=1, **options,
                            d3_backend=p.d3_backend, d3_damping=p.d3_damping, d3=p.plan.get("with_D3", True))
     pred = engine.calculate(p.atoms)
     forces = np.asarray(pred.forces)

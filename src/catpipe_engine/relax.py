@@ -29,7 +29,7 @@ def _ptrs(*arrays):
 
 def _queue_predictor(engine, batch, ids, coords, status, width, stream, kernels, with_stress=False, per_slot=False, refill=False):
     """Static graph inputs for the relaxation and Dimer queues."""
-    if engine.backend == "eqv2":
+    if engine.backend in ("eqv2","dpa3"):
         return engine.queue_predictor(batch, ids, coords, refill, with_stress)
     if engine.backend == "turbomace":
         from .turbo_tensors import search_predictor
@@ -55,6 +55,8 @@ def _queue_predictor(engine, batch, ids, coords, status, width, stream, kernels,
     # Retain only tensors, never the layout's reference back to the engine.
     cells, inverses, periodic = pool.cell, pool.inv, pool.pbc
     numbers, volumes, bias = pool.z, pool.volumes, pool.bias
+    if dispersion:
+        d3_cells, d3_inverses = pool.d3_cell, pool.d3_inv
 
     def step():
         # Capture once. Inactive slots reference a valid geometry but never write results.
@@ -75,8 +77,9 @@ def _queue_predictor(engine, batch, ids, coords, status, width, stream, kernels,
                                           backend=backend, radial_backend=radial_backend, table=table,
                                           message=message, with_stress=with_stress)
         if dispersion:
-            layout = SimpleNamespace(frame=frame, ptr=ptr, cell=cell, z=z, bias=select(bias))
-            de, df, ds = dispersion(layout, wrapped, with_stress=with_stress)
+            layout = SimpleNamespace(frame=frame, ptr=ptr, z=z, bias=select(bias),
+                                     cell=select(d3_cells), inv=select(d3_inverses))
+            de, df, ds = dispersion(layout, coords.view(size, 3), with_stress=with_stress)
             energy, forces = energy + de, forces + df
             if with_stress:
                 stress = stress + ds
@@ -92,7 +95,7 @@ def _solve(engine, batch, fixed, slots, memory, steps, criterion, fmax, maxstep,
            width, interval, stream):
     initial = batch.positions.contiguous()
     dev = initial.device
-    driver, kernels = libraries(torch.cuda.get_device_capability(dev))
+    driver, kernels = libraries(torch.cuda.get_device_capability(dev), graph=engine.backend != "dpa3")
     tasks, n = len(batch.counts), batch.counts[0]
     size = slots*n
     indices = torch.arange(slots, device=dev)
@@ -156,8 +159,13 @@ def optimize(engine, structures, *, fixed_indices=(), active_indices=None,
              alpha=12., memory=24, batch_size=None, criterion="norm", check_interval=4,
              neighbor_capacity=64, chunk_size=100):
     """Optimize independent structures. Fixed indices are zero-based and shared."""
-    weight = (next(engine.model.parameters()) if engine.backend=="eqv2" else engine.model.z_emb.weight)
-    if not weight.is_cuda or weight.dtype != torch.float32:
+    if engine.backend == "dpa3":
+        weight = next((p for p in engine.model.parameters() if p.dtype == torch.float32), None)
+    elif engine.backend == "eqv2":
+        weight = next(engine.model.parameters())
+    else:
+        weight = engine.model.z_emb.weight
+    if weight is None or not weight.is_cuda or weight.dtype != torch.float32:
         raise ValueError("Native LBFGS requires a float32 CUDA model")
     if torch.is_autocast_enabled():
         raise ValueError("Disable autocast for float32 GPU relaxation")
