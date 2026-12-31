@@ -1,4 +1,10 @@
-# OC20NEB reaction search with two backends
+# OC20NEB reaction search with two backends · 双后端反应搜索
+
+**CatPipe CUDA v0.8.3** · [中文说明](README.zh-CN.md) · [Setup and weights](#setup-and-weights)
+
+With Python 3.10+, install the dependencies using `python -m pip install ase 'tomli>=2; python_version < "3.11"'`, then run `python test_inputs.py` offline in this folder. No GPU or checkpoint is needed.
+
+在本目录运行上述命令即可离线检查两种后端的 14 个案例，无需 GPU 或模型权重。
 
 Start with a slab and a reaction. CatPipe relaxes the slab, generates and identifies adsorbates, builds and pairs endpoints, then searches with CI-NEB and Dimer. A **Verified** result passes the model's local vibrational test and connects to the target species on downhill relaxation. It does not establish the same adsorption site, saddle, or barrier as DFT.
 
@@ -37,7 +43,7 @@ Across all 14 local MatPES-PBE searches, 12 were Verified, one was Good only and
 
 ## Setup and weights
 
-Use a Linux or WSL2 CUDA environment with CatPipe CUDA 0.8.1 installed from the [project installation guide](https://github.com/Epikurz/catpipe-cuda/blob/main/INSTALL.md). Run the commands below in this directory. The model files are external and remain subject to their upstream terms.
+Use a Linux or WSL2 CUDA environment with CatPipe CUDA 0.8.3 installed from the [project installation guide](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/INSTALL.md). Run the commands below in this directory. The model files are external and remain subject to their upstream terms.
 
 | Backend | Original checkpoint | Source |
 |---|---|---|
@@ -71,10 +77,10 @@ python run.py turbomace --set extra
 
 ### EquiformerV2
 
-Follow [the EqV2 dependency instructions](https://github.com/Epikurz/catpipe-cuda/blob/main/docs/BACKENDS.md#eqv2) from the repository root. Set absolute paths to the two overlay directories **only for EqV2**. Use the original .pt file directly.
+Follow [the EqV2 dependency instructions](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/docs/BACKENDS.md#eqv2) from the repository root. Set absolute paths to the two overlay directories **only for EqV2**. Use the original .pt file directly.
 
 ```bash
-CC_ROOT="$(cd ../.. && pwd)"
+CC_ROOT="${CC_ROOT:-$(cd ../.. && pwd)}"
 PYTHONPATH="$CC_ROOT/overlay:$CC_ROOT/extra" python run.py eqv2 --case 9943_100-1 --out runs/smoke
 PYTHONPATH="$CC_ROOT/overlay:$CC_ROOT/extra" python run.py eqv2
 ```

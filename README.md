@@ -1,45 +1,52 @@
 # CatPipe CUDA
 
-**Huabo Zhao** · 0.8.2 · [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+**GPU workflows for surface reactions · 表面反应的 GPU 批量计算**
 
-## [v0.8.2 更新与升级说明](docs/RELEASE-0.8.2.md)
+[Release v0.8.3 · 版本下载](https://github.com/Epikurz/catpipe-cuda/releases/tag/v0.8.3) · [Install · 安装](INSTALL.md) · [OC20NEB examples · 测试案例](benchmarks/oc20neb/README.md) · [Citation · 引用](CITATION.cff)
 
-修复 Fast-D3 与 HPNN 算子注册，新增 [DPA3](docs/DPA3.md) 和 [团簇反应搜索](docs/CLUSTER_REACTIONS.md) 实验入口。旧版 D3 结果建议在新目录复算。
+CatPipe CUDA starts from a surface and a reaction list. It relaxes candidate structures, pairs reactants with products, searches for transition states and checks where each downhill path ends. Use the command line, the interactive menu or the local GUI.
 
-CatPipe CUDA 在 GPU 上批量计算表面吸附和反应网络。HPNN 和 TurboMACE 可通过命令行、编号菜单或本地图形工作台使用。v0.8.0 新增实验性 [EquiformerV2 后端](docs/BACKENDS.md#eqv2)，通过 TOML 和 Python API 启用。
+CatPipe CUDA 从表面结构和反应列表出发，批量弛豫候选构型，配对初末态，搜索过渡态，并检查沿虚频方向双向下坡后得到的物种。可使用命令行、交互菜单或本地图形工作台。
 
-## [OC20NEB 双后端测试包](benchmarks/oc20neb/README.md)
+## OC20NEB examples · OC20NEB 测试案例
 
-从公开裸表面和反应式出发，在 **EquiformerV2** 与 **TurboMACE + MatPES-PBE** 上独立搜索。包含 6 个对照例和 8 个扩展示例、[权重下载与校验](benchmarks/oc20neb/README.md#setup-and-weights)、[实测结果](benchmarks/oc20neb/reference.csv)和[原始 DFT 路径对照图](benchmarks/oc20neb/profiles.png)。6 个对照例按已有 EquiformerV2 Verified 结果选取，不能据此推断整个数据集的命中率。公开轨迹的中间图有能量和力，本组端点缺少能量，图中相对能量不能直接当作 DFT 能垒。
+[Download 14 cases · 下载 14 个案例](https://github.com/Epikurz/catpipe-cuda/releases/download/v0.8.3/CatPipe-OC20NEB-v0.8.3.zip) · [English guide](benchmarks/oc20neb/README.md) · [中文指南](benchmarks/oc20neb/README.zh-CN.md) · [Search results · 搜索记录](benchmarks/oc20neb/reference.csv) · [DFT profiles · 路径对照图](benchmarks/oc20neb/profiles.png)
 
-## 0.8.1
+The source tree and standalone ZIP contain the same 14 cases. Each search starts from a bare slab and a reaction, without DFT endpoints. Six cases have search references for both EquiformerV2 and TurboMACE + MatPES-PBE. The other eight have search references for MatPES-PBE only.
 
-- [OC20NEB 吸附物库](docs/OC20_ADS.md) 新增 25 个片段，H–H 键识别上限调整为 0.80 Å。
+源码和独立 ZIP 包含相同的 14 个案例。每次搜索从裸表面和反应式开始，无需提供 DFT 初末态。6 个案例提供 EquiformerV2 与 TurboMACE + MatPES-PBE 两套搜索记录，其余 8 个仅提供 MatPES-PBE 搜索记录。
 
-- 修复斜晶胞 ARC 回读时第三个晶格矢量的计算，保留倾斜真空方向及原子分数坐标。若旧结果受影响，请在新目录重新生成端点并搜索。
-- [HPNN2](docs/HPNN2.md) 支持兼容的 .pth 模型使用 CUDA 径向样条插值。默认后端仍为 hpnn。
-- [原子与基团转移](docs/GROUP_TRANSFER.md) 增加 C、OH、NH、NH2、CH3 和 CHO 的转移映射与验证。
+### Check the inputs offline · 离线检查输入
 
-## 计算流程
+With Python 3.10 or later, run the following from the repository root. If you extracted the standalone ZIP, open its top-level folder and skip the first line. These checks require no GPU or model weights.
 
-1. 固定指定原子，弛豫表面，按需生成单碳空位。
-2. 枚举、优化和识别吸附物，复用同一反应网络中的物种结果。
-3. 根据反应能筛选任务，为解离、转移与扩散反应生成末态并配对。
-4. 组合 CI-NEB、Dimer 和有限差分频率分析搜索过渡态。启用双下坡后，检查两端物种并记录 Verified 结果。
-5. 从归档分析反应路径和势能图。局部频率筛选与全自由度鞍点验证的含义不同，报告结果时请注明验证范围。
-
-## 快速开始
-
-按 [安装说明](INSTALL.md) 准备环境。安装时从随仓库提供的 TurboMACE 0.1.1 源码编译私有推理模块。无需另装 TurboMACE 或其 CUDA wheel。请自行提供适用的可信模型。仓库包含吸附物库、成键图、反应模板以及一个理想 bcc Fe(100) 2×2 示例。模型权重不随包提供。原生 D3 还需要外部参数表，具体选择应与模型的训练参考一致。
-
-启动图形工作台或编号菜单。
+使用 Python 3.10 或更新版本，在仓库根目录执行以下命令。若下载的是独立案例包，请进入解压后的顶层目录，跳过第一行。此步骤无需 GPU 或模型权重。
 
 ```bash
-catpipe gui
-catpipe menu
+cd benchmarks/oc20neb
+python -m pip install ase 'tomli>=2; python_version < "3.11"'
+python test_inputs.py
+python run.py eqv2 --case 9943_100-1 --prepare-only --out runs/preview
 ```
 
-命令行示例使用自备模型和内置的[理想铁表面](src/catpipe_app/data/Fe_bcc_100_2x2.vasp)。该结构由 ASE bcc100 生成，晶格常数 2.87 Å，共 6 层、24 个 Fe 原子，两侧真空各 10 Å，未经弛豫。请先验证模型覆盖 Fe、C、O。使用自己的表面时，将 `--example-surface` 换为 `--surface surface.vasp`。
+Inspect `runs/preview/eqv2/9943_100-1/` for the CH → C + H inputs. To run the search, follow the [backend setup](benchmarks/oc20neb/README.md#setup-and-weights) and choose a fresh output directory. Use `--set all` instead of `--case 9943_100-1` to run all 14 cases.
+
+在 `runs/preview/eqv2/9943_100-1/` 中可查看 CH → C + H 的输入。实际搜索前请按[后端说明](benchmarks/oc20neb/README.zh-CN.md)准备模型和环境，并使用新的输出目录。将 `--case 9943_100-1` 换成 `--set all` 可运行全部 14 个案例。
+
+> **Interpretation · 结果解读**<br>
+> The six paired cases were selected after successful EquiformerV2 searches. They cannot estimate a dataset-wide success rate. The [112 fixed-path geometries](benchmarks/oc20neb/images.csv) have DFT labels for interior images only. The plotted energy rise cannot give a DFT activation barrier without endpoint energies.
+>
+> 6 个对照案例按既往 EquiformerV2 验证成功的结果选取，不能据此估计整个数据集的成功率。[112 个固定路径构型](benchmarks/oc20neb/images.csv)仅包含中间图的 DFT 标注。由于缺少端点能量，不能从图中的能量升高值直接计算 DFT 活化能垒。
+
+## First project · 第一个项目
+
+Follow the [Linux or WSL2 installation guide](INSTALL.md) to build the bundled TurboMACE 0.1.1 inference core. Supply a trusted model trained for the elements in your system. Weights and the native D3 parameter table are external. If your model requires CC-D3, set `CATPIPE_D3_TABLE` as described in the guide.
+
+按 [Linux 或 WSL2 安装指南](INSTALL.md)编译内置的 TurboMACE 0.1.1 推理核心。请自行提供可信且覆盖体系元素的模型。模型权重和原生 D3 参数表需另行准备。若训练参考要求补加 CC-D3，请按指南设置 `CATPIPE_D3_TABLE`。
+
+Run from a working directory containing your own `model.tmace` for Fe, C and O. The [example slab](src/catpipe_app/data/Fe_bcc_100_2x2.vasp) is an unrelaxed 2×2 bcc Fe(100) surface with 24 atoms in six layers, a lattice parameter of 2.87 Å and 10 Å of vacuum on each side.
+
+在存有自备 Fe、C、O 模型 `model.tmace` 的工作目录中运行。[示例表面](src/catpipe_app/data/Fe_bcc_100_2x2.vasp)是未经弛豫的 2×2 bcc Fe(100)，共 6 层、24 个原子，晶格常数为 2.87 Å，两侧真空各 10 Å。
 
 ```bash
 catpipe init demo --template co --example-surface --model model.tmace
@@ -49,7 +56,27 @@ catpipe run -c demo/catpipe.toml
 catpipe status -c demo/catpipe.toml
 ```
 
-可用 `--template network-131` 选择 131 条反应。按体系修改生成的 TOML，下面的设置表示每条反应最多搜索 300 对，目标为 3 个独立 Verified 过渡态。候选耗尽时可能提前结束。
+| Task · 任务 | Command or option · 命令或选项 |
+|---|---|
+| Open the GUI or menu · 打开图形工作台或菜单 | `catpipe gui` / `catpipe menu` |
+| Use your slab in place of the example · 替换示例表面 | `--surface surface.vasp` |
+| Select the 131-reaction template · 使用 131 条反应模板 | `--template network-131` |
+| Resume with unchanged inputs · 保持输入一致并续算 | `catpipe resume -c demo/catpipe.toml` |
+
+## Search and verification · 搜索与验证
+
+1. Relax the surface with the selected atoms fixed. Optionally generate single-carbon vacancies.<br>
+   固定指定原子并弛豫表面，按需生成单碳空位。
+2. Enumerate, optimize and identify adsorbates. Reuse shared species across the network.<br>
+   枚举、优化并识别吸附物，在反应网络中复用相同物种的结果。
+3. Screen by reaction energy and pair endpoints for dissociation, transfer or diffusion.<br>
+   按反应能筛选任务，为解离、转移或扩散反应配对初末态。
+4. Search with CI-NEB and Dimer, check vibrational modes and follow both downhill directions. Report whether the frequency check covered local atoms or all active degrees of freedom.<br>
+   结合 CI-NEB 和 Dimer 搜索过渡态，检查振动模式并执行双向下坡。报告结果时请注明频率检查覆盖的是局部原子还是全部活动自由度。
+
+For example, edit the existing `[search]` section to try up to 300 pairs per reaction and stop at three distinct Verified groups. The search can end earlier if no candidates remain.
+
+例如，修改已有的 `[search]` 配置，让每条反应最多尝试 300 对构型，找到 3 个不同的 Verified 组后停止。候选耗尽时搜索会提前结束。
 
 ```toml
 [search]
@@ -58,26 +85,26 @@ max_pairs = 300
 verified_target = 3
 ```
 
-断点续算使用 `catpipe resume -c demo/catpipe.toml`。请保持模型、结构和配置与原任务一致。运行项目和模型建议存储在仓库外。
+## Backends · 计算后端
 
-## 使用指南
+| Backend · 后端 | Model and settings · 模型与设置 |
+|---|---|
+| [HPNN / HPNN2](docs/HPNN2.md) | HPNN is the default for `.pth`. Select HPNN2 for compatible CUDA radial splines. · `.pth` 默认使用 HPNN，兼容模型可选 HPNN2 径向样条。 |
+| [TurboMACE](docs/BACKENDS.md) | Use an exported `.tmace` model with the bundled core. · 使用已导出的 `.tmace` 模型和内置推理核心。 |
+| [EquiformerV2](docs/BACKENDS.md#eqv2) | Set `backend = "eqv2"` and `dispersion = "none"` for supported FAIR-Chem checkpoints. · 支持的 FAIR-Chem 检查点需显式指定后端并关闭外加色散。 |
+| [DPA3](docs/DPA3.md) | Experimental FT2DP and DPA-3.1-3M inference. Set `backend = "dpa3"`, `dispersion = "none"` and select `dpa3_head`. · 实验性推理，按检查点选择任务头。 |
 
-- [后端选择、模型格式和色散](docs/BACKENDS.md)
-- [图形工作台](docs/GUI.md)
-- [多表面计算](docs/SURFACE_CAMPAIGN.md)
-- [TurboMACE 自动调参](docs/GPU_TUNING.md)
-- [反应枚举、拆分和路径分析](TOOLS.md)
+## Guides and upgrades · 使用与升级
 
-## 作者、引用与许可
+- [GUI · 图形工作台](docs/GUI.md) · [Multiple surfaces · 多表面计算](docs/SURFACE_CAMPAIGN.md) · [GPU tuning · GPU 调参](docs/GPU_TUNING.md) · [Network tools · 网络分析](TOOLS.md)
+- [Cluster searches · 团簇搜索](docs/CLUSTER_REACTIONS.md) · [Group transfer · 基团转移](docs/GROUP_TRANSFER.md) · [OC20 adsorbates · OC20 吸附物](docs/OC20_ADS.md) · [Collapse detection · 结构塌缩检测](docs/FS_GUARD.md)
+- [v0.8.2 upgrade notes · 升级说明](docs/RELEASE-0.8.2.md) — Recompute affected pre-0.8.2 CC-D3 results in a fresh directory. For oblique ARC cells read before v0.8.1, check the third lattice vector and regenerate affected endpoints.<br>
+  请在新目录复算受旧版 CC-D3 影响的结果。对 v0.8.1 之前读入的斜晶胞 ARC，请检查第三个晶格矢量，必要时重新生成端点。
 
-作者为 Huabo Zhao。使用本软件发表研究时，欢迎引用 [CITATION.cff](CITATION.cff)，并根据实际使用的方法引用模型、算法与第三方软件。
+## Citation and licensing · 引用与许可
 
-CatPipe CUDA 原创部分采用 [Apache License 2.0](LICENSE)。内置 TurboMACE 推理核心与 LASP-D3 衍生组件保留各自的 MIT 许可。详见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。模型、原生 D3 参数表与用户输入的授权由各自提供者决定。
+**Huabo Zhao** · [CITATION.cff](CITATION.cff) · [Apache-2.0](LICENSE) · [NOTICE](NOTICE) · [Third-party notices · 第三方声明](THIRD_PARTY_NOTICES.md)
 
-## 0.8.0
+Please cite the software, models, methods and datasets you use. The original CatPipe CUDA code is Apache-2.0. The bundled TurboMACE and LASP-D3 components retain their MIT licenses. See the [OC20NEB data provenance](benchmarks/oc20neb/README.md#data-provenance) for attribution and modifications.
 
-新增 EquiformerV2 OC20 31M All+MD 固定晶胞推理，支持批量弛豫、CI-NEB、Dimer、有限差分频率、Auto-TS 和双下坡。请显式设置 `backend = "eqv2"` 和 `dispersion = "none"`。模型和 FAIR-Chem 需另行准备。详见[安装与配置](docs/BACKENDS.md#eqv2)。
-
-## 0.7.1
-
-TurboMACE 解离终态筛选支持[单帧异常隔离和原子塌缩检测](docs/FS_GUARD.md)。
+请引用实际使用的软件、模型、方法和数据集。CatPipe CUDA 原创代码采用 Apache-2.0，内置 TurboMACE 和 LASP-D3 组件保留各自的 MIT 许可。案例数据来源及修改见 [OC20NEB 数据说明](benchmarks/oc20neb/README.md#data-provenance)。
