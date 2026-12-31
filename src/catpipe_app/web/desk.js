@@ -203,7 +203,7 @@ function editor() {
     }
   });
   $('backEditor').onclick=()=>showPage('project');
-  for(const [section,label] of Object.entries({surface:'表面',calculator:'计算设备',optimization:'结构优化',performance:'TurboMACE 分阶段批大小',search:'TS 配对与停止条件',verification:'频率与验证',sampling:'构型采样',fs_options:'末态去重',ts_options:'NEB 与 Dimer',output:'输出控制'})) {
+  for(const [section,label] of Object.entries({surface:'表面',calculator:'计算设备',optimization:'结构优化',performance:'HPNN2 与 TurboMACE 分阶段批大小',search:'TS 配对与停止条件',verification:'频率与验证',sampling:'构型采样',fs_options:'末态去重',ts_options:'NEB 与 Dimer',output:'输出控制'})) {
     g=group('project',label,section==='search'?'仅填写一种目标。单反应覆盖值可在预览中核对。':'留空沿用 JSON 或程序默认设置。');
     for(const [fieldName,rule] of Object.entries(meta.fields)) {
       const [s,key]=fieldName.split('.');
@@ -383,7 +383,7 @@ function compute() {
   let row=actions(g);
   for(const [key,name] of Object.entries({check:'检查输入',single:'GPU 单点',tune:'GPU 预计算',run:'启动计算',resume:'断点续算',stage:'分阶段运行'})) {
     button(row,name,()=>run(key,{config:saved(),stage:value('stage')},
-      key==='check'?'':key==='tune'?'请确认使用可信 TurboMACE 模型预计算，生成新的推荐 TOML 和报告。':'请确认模型可信且设备空闲。执行'+name+'？\n'+saved()+'\n'+value('model')+'\n输出 '+source.snapshot.output+'\n设备 '+(source.snapshot.data.calculator?.device||'cuda:0')+' · DFT-D3 '+(source.snapshot.d3?'开启':'关闭')),key==='run');
+      key==='check'?'':key==='tune'?'请确认使用可信的 HPNN2 或 TurboMACE 模型预计算，生成新的推荐 TOML 和报告。':'请确认模型可信且设备空闲。执行'+name+'？\n'+saved()+'\n'+value('model')+'\n输出 '+source.snapshot.output+'\n设备 '+(source.snapshot.data.calculator?.device||'cuda:0')+' · DFT-D3 '+(source.snapshot.d3?'开启':'关闭')),key==='run');
   }
   g=group('compute','环境诊断');
   field(g,'mode','范围',[['cpu','跳过 GPU 探测'],['gpu','完整 GPU 环境'],['tools','仅离线工具']]);

@@ -1,6 +1,6 @@
 # OC20NEB reaction search with two backends · 双后端反应搜索
 
-**CatPipe CUDA v0.8.3** · [中文说明](README.zh-CN.md) · [Setup and weights](#setup-and-weights)
+**CatPipe CUDA v0.8.4** · [中文说明](README.zh-CN.md) · [Setup and weights](#setup-and-weights)
 
 With Python 3.10+, install the dependencies using `python -m pip install ase 'tomli>=2; python_version < "3.11"'`, then run `python test_inputs.py` offline in this folder. No GPU or checkpoint is needed.
 
@@ -43,7 +43,7 @@ Across all 14 local MatPES-PBE searches, 12 were Verified, one was Good only and
 
 ## Setup and weights
 
-Use a Linux or WSL2 CUDA environment with CatPipe CUDA 0.8.3 installed from the [project installation guide](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/INSTALL.md). Run the commands below in this directory. The model files are external and remain subject to their upstream terms.
+Use a Linux or WSL2 CUDA environment with CatPipe CUDA 0.8.4 installed from the [project installation guide](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.4/INSTALL.md). Run the commands below in this directory. The model files are external and remain subject to their upstream terms.
 
 | Backend | Original checkpoint | Source |
 |---|---|---|
@@ -77,7 +77,7 @@ python run.py turbomace --set extra
 
 ### EquiformerV2
 
-Follow [the EqV2 dependency instructions](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/docs/BACKENDS.md#eqv2) from the repository root. Set absolute paths to the two overlay directories **only for EqV2**. Use the original .pt file directly.
+Follow [the EqV2 dependency instructions](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.4/docs/BACKENDS.md#eqv2) from the repository root. Set absolute paths to the two overlay directories **only for EqV2**. Use the original .pt file directly.
 
 ```bash
 CC_ROOT="${CC_ROOT:-$(cd ../.. && pwd)}"

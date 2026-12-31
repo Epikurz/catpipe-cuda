@@ -36,10 +36,22 @@ def read_slab(source):
 
 def surface_carbons(slab, path):
     from ._chem.vasptools import struct
-    if np.ptp(slab.positions[:, 2]) < 1e-8:
-        return np.flatnonzero(slab.numbers == 6).tolist()
+    from .roles import selected
+    # POSCAR does not retain the ASE role array. Use the same ordered input
+    # for vacancy selection, including the single-layer shortcut.
+    ads = selected(slab) or []
+    substrate = np.ones(len(slab), dtype=bool)
+    substrate[ads] = False
+    if not substrate.any():
+        raise ValueError("Vacancy selection requires substrate atoms")
+    if np.ptp(slab.positions[substrate, 2]) < 1e-8:
+        return np.flatnonzero(substrate & (slab.numbers == 6)).tolist()
     geometry = struct(str(path))
-    return [i for i in geometry.getsurface(indices=True) if slab.numbers[i] == 6]
+    if ads:
+        geometry.ads_indices = ads
+    # Vacancy enumeration includes recessed lattice carbon, even where a large
+    # adsorbate cannot bind. Keep the independent geometric surface criterion.
+    return [i for i in geometry.getsurface("alpha", indices=True) if slab.numbers[i] == 6]
 
 
 def prepare_surface(engine, source, root, options, vacancies):

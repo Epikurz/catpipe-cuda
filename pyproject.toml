@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "catpipe-cuda"
-version = "0.8.3"
+version = "0.8.4"
 authors = [{name = "Huabo Zhao"}]
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/turbomace/LICENSE", "third_party/turbomace/THIRD_PARTY_NOTICES.md", "third_party/nanobind/LICENSE", "src/catpipe_engine/cuda/LICENSE", "src/catpipe_engine/eqv2/LICENSE"]

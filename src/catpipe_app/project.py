@@ -383,8 +383,8 @@ def load(path, *, require_model=True, campaign_slab=None, adsorption_only=None):
     if backend in ("eqv2","dpa3") and plan.get("with_D3", True):
         raise ValueError(f'{backend} requires dispersion="none"')
     if plan.get("performance"):
-        if backend != "turbomace":
-            raise ValueError("[performance] requires TurboMACE")
+        if backend not in ("turbomace", "hpnn2"):
+            raise ValueError("[performance] requires TurboMACE or HPNN2")
         for key, value in plan["performance"].items():
             if key not in PERFORMANCE or type(value) is not int or not 1 <= value <= 4096:
                 raise ValueError(f"Invalid performance.{key}")

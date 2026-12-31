@@ -50,7 +50,7 @@ class RelaxModel:
         return getattr(self.model, key)
 
     def _batched_evaluator(self, structures, r_list, stats, *, fixed_cell=False):
-        from turbomace._evaluation import BatchedEvaluator
+        from catpipe_turbomace._evaluation import BatchedEvaluator
         kernel = self.kernel
         guard = self.guard
 

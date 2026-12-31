@@ -105,17 +105,27 @@ def _compute(coords, key, mode, factor, device):
     return output
 
 
+def _membership(frame):
+    from .roles import selected
+    ids = selected(frame) if hasattr(frame, "numbers") else getattr(frame, "ads_indices", None)
+    return None if ids is None else tuple(sorted(ids))
+
+
 def _batch(frames, mode, device, factor=None):
     groups = {}
     for idx, a in enumerate(frames):
         z, cell, pbc, xyz = _frame(a, mode == "fingerprints")
+        if mode == "fingerprints":
+            # Only permute identical elements within the same role.
+            ads = set(_membership(a) or ())
+            z = tuple((v, i in ads) for i, v in enumerate(z))
         groups.setdefault((z, cell, pbc), []).append((idx, xyz))
     if not groups:
         return np.empty((0,) + {"overlaps": (), "distances": (0, 0),
                                 "fingerprints": (0,)}[mode], bool if mode == "overlaps" else float)
     if mode != "overlaps" and len({len(k[0]) for k in groups}) != 1:
         raise ValueError("Expected equal atom counts")
-    if mode == "fingerprints" and len({k[0] for k in groups}) != 1:
+    if mode == "fingerprints" and len({tuple(v for v, _ in k[0]) for k in groups}) != 1:
         raise ValueError("Fingerprints require a common atom order")
     result = [None] * sum(map(len, groups.values()))
     for key, rows in groups.items():
@@ -146,7 +156,7 @@ def overlaps(frames, factor=.7, *, device="auto"):
 
 
 def fingerprints(frames, *, device="auto"):
-    """CatPipe 3D mean distances (including self) sorted within each element."""
+    """CatPipe 3D mean distances (including self) sorted within each element and role."""
     return _batch(frames, "fingerprints", device)
 
 
@@ -163,6 +173,7 @@ def deduplicate(frames, energies, *, dist_dif=.2, ene_diff=.1, device="auto", re
         raise ValueError("Expected positive finite thresholds")
     if not frames:
         return ([], []) if return_mapping else []
+    roles = [_membership(a) for a in frames]
     vectors = fingerprints(frames, device=device)
     scale = max(np.abs(a.cell if hasattr(a, "numbers") else a.D2C).max() for a in frames)
     tol = 128 * np.finfo(float).eps * max(1., scale) * vectors.shape[1]**1.5
@@ -170,18 +181,20 @@ def deduplicate(frames, energies, *, dist_dif=.2, ene_diff=.1, device="auto", re
     def reference(i):
         if i not in exact:
             a = frames[i]
-            exact[i] = (np.array(a._vect_dist_scalar()) if hasattr(a, "_vect_dist_scalar")
+            exact[i] = (np.array(a._vect_dist_scalar()) if roles[i] is None and hasattr(a, "_vect_dist_scalar")
                         else fingerprints([a], device="cpu")[0])
         return exact[i]
 
     representatives = list(range(len(frames)))
     keep = []
-    first = 0
+    from collections import deque
+    windows = {}
     for i in np.argsort(energies, kind="stable").tolist():
-        while first < len(keep) and energies[i] - energies[keep[first]] >= ene_diff:
-            first += 1
-        if first < len(keep):
-            candidates = keep[first:]
+        window = windows.setdefault(roles[i], deque())
+        while window and energies[i] - energies[window[0]] >= ene_diff:
+            window.popleft()
+        if window:
+            candidates = list(window)
             diff = np.linalg.norm(vectors[candidates] - vectors[i], axis=1)
             for k in np.flatnonzero(np.abs(diff - dist_dif) <= tol):
                 diff[k] = np.linalg.norm(reference(i) - reference(candidates[k]))
@@ -190,4 +203,5 @@ def deduplicate(frames, energies, *, dist_dif=.2, ene_diff=.1, device="auto", re
                 representatives[i] = candidates[match.argmax()]
                 continue
         keep.append(i)
+        window.append(i)
     return (keep, representatives) if return_mapping else keep

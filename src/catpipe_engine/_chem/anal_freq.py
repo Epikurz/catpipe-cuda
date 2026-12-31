@@ -27,8 +27,8 @@ def readfreq(filename):
                 break
         return np.array(block),freq
 
-def get_bond(slab:struct,isname:str,fsname1:str,fsname2:str,database:dict,bmin=0.78, bmax=1.6):
-    ads_is = get_is(slab,isname, database,bmin,bmax)
+def get_bond(slab:struct,isname:str,fsname1:str,fsname2:str,database:dict,bmin=0.78, bmax=1.6, *, ads_indices=None):
+    ads_is = get_is(slab,isname, database,bmin,bmax,ads_indices=ads_indices)
     #print(ads_is)
     if ads_is == None:
         #print("fail to get adsorbate: %s" %(isname))
@@ -62,7 +62,7 @@ def get_bond(slab:struct,isname:str,fsname1:str,fsname2:str,database:dict,bmin=0
 
     return possible_bonds
 
-def anal_mode(ts_arc,vect_out,isname,fs1,fs2,datadict,graphdata,bmin=0.78,bmax=1.6,freq_min = -100, overlap_factor=0.7):
+def anal_mode(ts_arc,vect_out,isname,fs1,fs2,datadict,graphdata,bmin=0.78,bmax=1.6,freq_min = -100, overlap_factor=0.7, *, ads_indices=None):
 
     from .arc_geometry import ts_geometry_issues
     issues = ts_geometry_issues(ts_arc, factor=overlap_factor)
@@ -71,7 +71,7 @@ def anal_mode(ts_arc,vect_out,isname,fs1,fs2,datadict,graphdata,bmin=0.78,bmax=1
         return "bad"
     arc = ALLSTR(ts_arc)
 
-    arc.recog(graphdata,bmin,bmax,overlap_factor)
+    arc.recog(graphdata,bmin,bmax,overlap_factor,ads_by_frame=[ads_indices])
 
     stru = arc.allstr[0][0]
 
@@ -82,7 +82,7 @@ def anal_mode(ts_arc,vect_out,isname,fs1,fs2,datadict,graphdata,bmin=0.78,bmax=1
 
     #print(arc.allstr[0][-1])
 
-    bond = get_bond(stru,isname,fs1,fs2,datadict,bmin,bmax)
+    bond = get_bond(stru,isname,fs1,fs2,datadict,bmin,bmax,ads_indices=ads_indices)
     #print(bond)
 
     vectors, freq = readfreq(vect_out)

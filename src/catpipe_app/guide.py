@@ -83,7 +83,7 @@ save_all 保存全部优化构型，save_pairs 保存配对结构。单反应覆
 填写名称、帧号、元素组成，例如 C 1 O 1 H 1。按结构中的原子编号核对连通片段。
 最低 z 原子作为原点。追加构型保留主构型，反应中继续使用物种原名。
 历史任务可用 CATPIPE_LIBRARY_REVISION=builtin 或先前版本目录指定只读库。"""),
-    ("TurboMACE GPU 预计算", "surface_batch is_batch fs_batch endpoint_batch neb_batch dimer_slots freq_batch full_freq_batch downhill_batch", """30 对当前项目做短步实测，另存推荐配置和 JSON 计时报告。打开新 TOML 再运行。
+    ("HPNN2 与 TurboMACE GPU 预计算", "surface_batch is_batch fs_batch endpoint_batch neb_batch dimer_slots freq_batch full_freq_batch downhill_batch", """30 对当前项目做短步实测，另存推荐配置和 JSON 计时报告。打开新 TOML 再运行。
 [performance] surface_batch 控制表面与缺陷弛豫，is_batch 和 fs_batch 为初态和解离末态弛豫上限，endpoint_batch 和 downhill_batch 控制端点和下坡。
 neb_batch 按内部图像分块，dimer_slots 为同时活跃的 Dimer 数。freq_batch 和 full_freq_batch 控制局部与全自由原子频率位移批大小。
 推荐值仅针对当前模型、显卡和样本。更换模型或表面后建议重测。"""),

@@ -140,3 +140,67 @@ def test_chunk_retry_isolated_and_cached(engine):
         assert r.energy == pytest.approx(ref.energy, abs=1e-4)
     with pytest.raises(ValueError, match="chunk size"):
         engine.optimize(frames, chunk_size=0)
+
+
+def test_oom_backoff_preserves_completed_and_neighbor_retries(monkeypatch, caplog):
+    from types import SimpleNamespace
+    calls, releases = [], []
+    engine = SimpleNamespace(clear_solver_cache=lambda: releases.append("graphs"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: releases.append("cuda"))
+
+    def solve(ids, slots, width):
+        calls.append((tuple(ids), slots, width))
+        if ids[0] >= 8 and slots > 2:
+            raise torch.cuda.OutOfMemoryError("simulated")
+        stats = np.zeros((len(ids), 2), dtype=int)
+        if 9 in ids and width == 8:
+            stats[ids.index(9), 0] = -9
+        return None, None, None, stats, None
+
+    done = []
+    for ids, result in relax._adaptive_chunks(engine, list(range(19)), 8, 8, 8, solve):
+        done.extend(i for i, row in zip(ids,result[3]) if row[0] >= 0)
+    assert sorted(done) == list(range(19))
+    assert [s for _,s,_ in calls[:4]] == [8,8,4,2]
+    assert calls[4] == ((9,),1,16)
+    assert all(min(ids) >= 8 and s <= 2 for ids,s,_ in calls[3:])
+    assert releases == ["graphs", "cuda"]*2
+    assert "slots 8 -> 4" in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["CUDA error: out of memory", "CUDA error: illegal memory access"])
+def test_oom_stops_at_one_and_propagates_other_errors(monkeypatch, reason):
+    from types import SimpleNamespace
+    sizes = []
+    engine = SimpleNamespace(clear_solver_cache=lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def solve(ids, slots, width):
+        sizes.append(len(ids))
+        raise RuntimeError(reason)
+
+    with pytest.raises(RuntimeError, match=reason):
+        list(relax._adaptive_chunks(engine, list(range(7)), 1, 8, 8, solve))
+    assert sizes == ([7,3,1] if "out of memory" in reason else [7])
+
+
+def test_cuda_oom_retry_matches_small_batch(engine, monkeypatch):
+    frames = [molecule(x) for x in (1.1,1.2,1.3,1.4,1.5)]
+    opts = dict(fixed_indices=[0], steps=2)
+    ref = engine.optimize(frames, batch_size=2, chunk_size=2, **opts)
+    orig = relax.evaluate
+    failed = []
+
+    def limited(*args, **kwargs):
+        if not failed:
+            failed.append(True)
+            raise torch.cuda.OutOfMemoryError("simulated graph warmup")
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(relax, "evaluate", limited)
+    actual = engine.optimize(frames, batch_size=4, **opts)
+    assert failed and all(row["slots"] <= 2 for row in engine.last_optimization)
+    for a,b in zip(actual, ref, strict=True):
+        np.testing.assert_allclose(a.positions,b.positions,atol=1e-5)
+        np.testing.assert_array_equal(a.active_indices,b.active_indices)
+        assert a.energy == pytest.approx(b.energy, abs=1e-5)

@@ -6,16 +6,19 @@ import numpy as np
 from .vasptools import get_radi, struct
 
 
-def get_is(slab, isname, database, bmin=0.78, bmax=1.15):
+def get_is(slab, isname, database, bmin=0.78, bmax=1.15, *, ads_indices=None):
     reference = [slab.tran2d(atom) for atom in database[isname]]
     elements = {atom[3] for atom in reference}
-    candidates = [atom for atom in slab.all if atom[3] in elements]
+    atoms = slab.all if ads_indices is None else [slab.all[i] for i in ads_indices]
+    if ads_indices is not None and len(atoms) != len(reference):
+        return None
+    candidates = [atom for atom in atoms if atom[3] in elements]
     _, matches = slab.getads(candidates, reference, bmin, bmax, first_only=True)
     return [list(atom) for atom in matches[0]] if matches else None
 
 
-def get_is_index(slab, isname, database):
-    atoms = get_is(slab, isname, database)
+def get_is_index(slab, isname, database, *, ads_indices=None):
+    atoms = get_is(slab, isname, database, ads_indices=ads_indices)
     return [slab.all.index(atom) for atom in atoms] if atoms else None
 
 
@@ -34,7 +37,7 @@ def get_fs_and_sites(slab: struct, isname, fsname1, fsname2, database,
     clean = slab
     for atom in ads_is:
         clean = clean.remove(atom)  # remove returns a new structure
-    sites = np.asarray(clean.delaunaysites()).reshape(-1, 3)
+    sites = np.asarray(clean.delaunaysites(periodic_fallback=True, anchors=(left[0][3],right[0][3]))).reshape(-1, 3)
     return splits, (sites + [0., 0., 1.3 / slab.c_norm]).tolist()
 
 

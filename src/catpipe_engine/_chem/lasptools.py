@@ -35,11 +35,11 @@ class ALLSTR(object):
             return
 
         self.allstr.sort(key=lambda row: row[1])
-        if device != "reference":
+        if device != "reference" or any(hasattr(r[0], "ads_indices") for r in self.allstr):
             from ..geometry import deduplicate
             ids, mapping = deduplicate(
                 [r[0] for r in self.allstr], [r[1] for r in self.allstr],
-                dist_dif=dist_dif, ene_diff=ene_diff, device=device, return_mapping=True)
+                dist_dif=dist_dif, ene_diff=ene_diff, device="cpu" if device == "reference" else device, return_mapping=True)
             self.representatives = {row[2]: self.allstr[rep][2]
                                     for row, rep in zip(self.allstr, mapping, strict=True)}
             self.cleanstr = [self.allstr[i] for i in ids]
@@ -73,7 +73,7 @@ class ALLSTR(object):
             else:
                 self.cleanstr.append(entry)
 
-    def recog(self,database ="ads_graph.json",bmin = 0.78,bmax = 1.15, overlap_factor=0.7, *, device="auto"):
+    def recog(self,database ="ads_graph.json",bmin = 0.78,bmax = 1.15, overlap_factor=0.7, *, device="auto", ads_by_frame=None):
         if isinstance(database, dict):
             data = database
         else:
@@ -100,7 +100,8 @@ class ALLSTR(object):
                 self.allstr[i].append([])
                 recog_list.append([])
                 continue
-            recog_result = temp.recognition(data,bmin,bmax)
+            ids = None if ads_by_frame is None else ads_by_frame[self.allstr[i][2]]
+            recog_result = temp.recognition(data,bmin,bmax,ads_indices=ids)
             recog_result.sort()
             self.allstr[i].append(recog_result)
             recog_list.append(recog_result)

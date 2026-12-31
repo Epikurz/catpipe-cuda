@@ -1,10 +1,13 @@
 """GPU queue of independent fixed-cell relaxations."""
+import gc
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 
+from . import batch_policy
 from .constraints import height_limit, selection
 from .native import libraries, check, solve_cached
 from .network import evaluate
@@ -152,6 +155,60 @@ def _solve(engine, batch, fixed, slots, memory, steps, criterion, fmax, maxstep,
             final_f.view(tasks,n,3).cpu().numpy(), stats, voigt)
 
 
+def _adaptive_chunks(engine, group, slots, chunk_size, neighbor_capacity, solve, atoms=1):
+    """Retry only unfinished frames. Keep smaller limits for this atom-count group."""
+    start = 0
+    pending = []
+    while pending or start < len(group):
+        if not pending:
+            ids = group[start:start + chunk_size]
+            start += len(ids)
+            pending.append((ids, neighbor_capacity))
+        ids, width = pending.pop()
+        key = ("relax", atoms, width)
+        if batch_policy.enabled(engine):
+            chunk_size = min(chunk_size, getattr(engine, "_oom_chunks", {}).get(key, chunk_size))
+        if len(ids) > chunk_size:
+            pending.append((ids[chunk_size:], width))
+            ids = ids[:chunk_size]
+        active = batch_policy.limit(engine, key, min(slots, len(ids)))
+        try:
+            result = solve(ids, active, width)
+        except RuntimeError as exc:
+            # PyTorch raises OutOfMemoryError. LibTorch graph calls cross the
+            # C ABI as RuntimeError, so accept only explicit CUDA OOM messages.
+            if not batch_policy.oom(exc):
+                raise
+            if getattr(engine, "_tuning", False) or len(ids) == 1:
+                raise
+        else:
+            stats = result[3]
+            retry = [i for i, row in zip(ids, stats, strict=True) if row[0] < 0]
+            if retry:
+                # Neighbor overflow needs a wider list, even after splitting.
+                required = int(-stats[:, 0].min())
+                pending.append((retry, ((11 * required + 79) // 80) * 8))
+            yield ids, result
+            continue
+
+        # Leave the exception scope first so the traceback releases the failed
+        # batch, graph capture and autograd temporaries before the next attempt.
+        slots = max(1, active // 2)
+        batch_policy.remember(engine, key, slots)
+        chunk_size = max(1, len(ids) // 2)
+        if batch_policy.enabled(engine):
+            if not hasattr(engine, "_oom_chunks"):
+                engine._oom_chunks = {}
+            engine._oom_chunks[key] = chunk_size
+        logging.getLogger(__name__).warning(
+            "CUDA OOM during relaxation: retrying %d frames with slots %d -> %d, chunk_size %d",
+            len(ids), active, slots, chunk_size)
+        engine.clear_solver_cache()
+        gc.collect()
+        torch.cuda.empty_cache()
+        pending.append((ids, width))
+
+
 @torch.inference_mode(False)
 @torch.enable_grad()
 def optimize(engine, structures, *, fixed_indices=(), active_indices=None,
@@ -198,37 +255,29 @@ def optimize(engine, structures, *, fixed_indices=(), active_indices=None,
         stream = engine._solver_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
+            def solve(indices, active_slots, width):
+                batch = engine.prepare_batch(frames[i] for i in indices)
+                if not torch.isfinite(batch.positions).all():
+                    raise ValueError("Nonfinite positions")
+                fixed_gpu = torch.as_tensor(np.stack([masks[i] for i in indices]), device=weight.device)
+                return _solve(engine, batch, fixed_gpu, active_slots, memory, steps, criterion,
+                              fmax, maxstep, alpha, width, check_interval, stream)
+
             for group in groups.values():
-                for start in range(0, len(group), chunk_size):
-                    indices = group[start:start + chunk_size]
-                    width = neighbor_capacity
-                    while indices:
-                        batch = engine.prepare_batch(frames[i] for i in indices)
-                        if not torch.isfinite(batch.positions).all():
-                            raise ValueError("Nonfinite positions")
-                        mask = np.stack([masks[i] for i in indices])
-                        fixed_gpu = torch.as_tensor(mask, device=weight.device)
-                        result = _solve(engine, batch, fixed_gpu, min(slots,len(indices)), memory,
-                                        steps, criterion, fmax, maxstep, alpha, width,
-                                        check_interval, stream)
-                        positions, energies, forces, stats, stress = result
-                        retry = []
-                        for j, i in enumerate(indices):
-                            if stats[j, 0] < 0:
-                                retry.append(i)
-                                continue
-                            xyz = positions[j].astype(float)
-                            xyz[mask[j]] = np.asarray(frames[i].positions)[mask[j]]
-                            mobile = forces[j, ~mask[j]].astype(float)
-                            norms = np.linalg.norm(mobile, axis=1) if criterion == "norm" else abs(mobile)
-                            peak = float(norms.max(initial=0))
-                            results[i] = Relaxation(xyz, float(energies[j]), forces[j].astype(float),
-                                                    peak, int(stats[j,0]), int(stats[j,1]), peak <= fmax,
-                                                    np.flatnonzero(~mask[j]),
-                                                    None if np.isnan(stress[j]).all() else stress[j])
-                        indices = retry
-                        if retry:
-                            # Observed peak local density plus 10% headroom, aligned to eight.
-                            required = int(-stats[:, 0].min())
-                            width = ((11 * required + 79) // 80) * 8
+                for indices, result in _adaptive_chunks(engine, group, slots, chunk_size,
+                                                        neighbor_capacity, solve, len(frames[group[0]].numbers)):
+                    positions, energies, forces, stats, stress = result
+                    for j, i in enumerate(indices):
+                        if stats[j, 0] < 0:
+                            continue
+                        mask = masks[i]
+                        xyz = positions[j].astype(float)
+                        xyz[mask] = np.asarray(frames[i].positions)[mask]
+                        mobile = forces[j, ~mask].astype(float)
+                        norms = np.linalg.norm(mobile, axis=1) if criterion == "norm" else abs(mobile)
+                        peak = float(norms.max(initial=0))
+                        results[i] = Relaxation(xyz, float(energies[j]), forces[j].astype(float),
+                                                peak, int(stats[j,0]), int(stats[j,1]), peak <= fmax,
+                                                np.flatnonzero(~mask),
+                                                None if np.isnan(stress[j]).all() else stress[j])
     return results

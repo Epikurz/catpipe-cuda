@@ -300,6 +300,7 @@ class struct(object):
 
     def remove(self, to_remove):
         cp = copy.deepcopy(self)
+        inserted = {id(cp.all[i]) for i in getattr(cp, "ads_indices", ())}
         ele_index = self.get_element(to_remove[3])
         if to_remove in self.classed[ele_index]:
             if cp.element_num[ele_index] > 1:
@@ -314,6 +315,10 @@ class struct(object):
             print("there is no %s \n" %(to_remove))
 
         cp.all = cp.getall()
+        if hasattr(cp, "ads_indices"):
+            cp.ads_indices = [i for i, atom in enumerate(cp.all) if id(atom) in inserted]
+            if not cp.ads_indices:
+                del cp.ads_indices
         return cp
 
     def add(self, to_add):
@@ -322,7 +327,9 @@ class struct(object):
     def add_atoms(self, atoms):
         """Return a copy with new atoms appended in the existing species order."""
         result = copy.deepcopy(self)
+        inserted = {id(result.all[i]) for i in getattr(result, "ads_indices", ())}
         for atom in atoms:
+            inserted.add(id(atom))
             symbol = atom[3]
             if symbol in result.element_type:
                 index = result.get_element(symbol)
@@ -333,6 +340,7 @@ class struct(object):
                 result.element_num.append(1)
                 result.classed.append([atom])
         result.all = result.getall()
+        result.ads_indices = [i for i,a in enumerate(result.all) if id(a) in inserted]
         return result
 
     def dist(self,a,b):
@@ -771,71 +779,85 @@ class struct(object):
 
         return tooclose
 
-    def getsurface(self,alpha_value=0.5, *, indices=False):
-        '''
-        1.build 3x3 supercell
-        2.convert all atoms into a nd.array in cartesian coordinates
-        3.get the convex hull of the atoms
-        4.the atoms in original structure and in the convex hull is at bottom or top
-        '''
-        thickness, above_floor, allcoord = self.get_thickness()
+    def _substrate_indices(self):
+        from ..constraints import _indices
+        excluded = set(_indices(getattr(self, "ads_indices", ()), len(self.all), "adsorbate"))
+        return [i for i in range(len(self.all)) if i not in excluded]
 
-        z = (above_floor + thickness*0.5)
-        surfacelist = []
-        allatoms = []
-        for i in range(len(self.all)):
-            allatoms.append(self.tran2c(self.all[i])[0:3])
-            #allatoms.append(self.all[i][0:3])
-        all = np.array(allatoms)
-        copyall = copy.deepcopy(all)
-        for i in [[1,0,0],[1,1,0],[1,-1,0],[0,1,0],[0,-1,0],[-1,0,0],[-1,1,0],[-1,-1,0]]:
-            new = copyall + self.tran2c(i)
-            all = np.vstack((all,new))
-        #print(all)
-        #plotalpha(all)
-        #plotalpha(copyall)
-        #alpha_small = alphashape(copyall,alpha=0.4)
-        from alphashape import alphashape
-        alpha = alphashape(all,alpha=alpha_value)
-        #print(alpha_small.vertices)
-        #print(alpha.vertices)
-        #print(len(copyall))
-        temp = []
-        for k in alpha.vertices:
-            temp.append(k.tolist())
+    def getsurface(self, alpha_value=None, *, indices=False, anchors=()):
+        """Probe from above, scan with 'alpha', or supply a fixed alpha value."""
+        from .surface_probe import default_probe, surface_method, anchor_surface
+        from .surface_alpha import SurfaceSelection, select_surface
+        keep = self._substrate_indices()
+        if not keep:
+            raise ValueError("Surface selection requires substrate atoms")
+        points = np.asarray([self.tran2c(self.all[i])[:3] for i in keep])
+        if alpha_value is None:
+            alpha_value = surface_method()
+        if alpha_value == "probe":
+            radii = [covalent_radii[atomic_numbers[self.all[i][3]]] for i in keep]
+            result = default_probe(points, self.D2C, radii)
+            if anchors:
+                result = anchor_surface(points, self.D2C, radii, anchors, result)
+            if not result.indices:
+                fallback = select_surface(points, self.D2C)
+                result = SurfaceSelection(fallback.indices, fallback.alpha, fallback.interval,
+                                          "probe_empty_" + fallback.method)
+        elif alpha_value == "alpha":
+            result = select_surface(points, self.D2C)
+        elif isinstance(alpha_value, str):
+            raise ValueError("Expected 'probe', 'alpha' or a numeric alpha value")
+        else:
+            from alphashape import alphashape
+            offsets = [(0,0,0), (1,0,0), (1,1,0), (1,-1,0), (0,1,0),
+                       (0,-1,0), (-1,0,0), (-1,1,0), (-1,-1,0)]
+            images = points[None,:,:] + (np.asarray(offsets) @ self.D2C)[:,None,:]
+            mesh = alphashape(images.reshape(-1,3), alpha=alpha_value)
+            vertices = set(map(tuple, mesh.vertices))
+            mid = (points[:,2].max() + points[:,2].min())*.5
+            ids = tuple(i for i,p in enumerate(points) if p[2] > mid and tuple(p) in vertices)
+            result = SurfaceSelection(ids, alpha_value, None, "fixed")
+        if len(keep) != len(self.all):
+            from dataclasses import replace
+            # Map both the seeds and per-atom diagnostics back to the input numbering.
+            updates = dict(indices=tuple(keep[i] for i in result.indices))
+            if hasattr(result, "areas"):
+                areas = np.zeros((len(result.areas), len(self.all)))
+                areas[:, keep] = result.areas
+                updates["areas"] = tuple(map(tuple, areas.tolist()))
+            result = replace(result, **updates)
+        self.surface_selection = result
+        return list(result.indices) if indices else [self.all[i] for i in result.indices]
 
-        copyall = copyall.tolist()
-
-        for j in copyall:
-
-            #print(j)
-            if j in temp and j[2] > z:
-
-                #indice = np.where(copyall == j)
-                #print(indice)
-                #inx = indice[0][0]
-                inx = copyall.index(j)
-                #print(self.tran2c(self.all[indice[0][0]]))
-                #print(self.all[inx] in self.all)
-                surfacelist.append(inx if indices else self.all[inx])
-            #else:
-            #    print("not vertices")
-        return surfacelist
-
-    def recognition(self, ads_graph, bond_min=0.78, bond_max=1.15):
+    def recognition(self, ads_graph, bond_min=0.78, bond_max=1.15, *, ads_indices=None):
         """Return the species identified by composition and element-labelled bonds."""
-        names, _ = self._recognize_adsorbates(ads_graph, bond_min, bond_max, include_atoms=False)
+        names, _ = self._recognize_adsorbates(ads_graph, bond_min, bond_max, include_atoms=False, ads_indices=ads_indices)
         return names
 
-    def _recognize_adsorbates(self, ads_graph, bond_min, bond_max, *, include_atoms):
+    def _recognize_adsorbates(self, ads_graph, bond_min, bond_max, *, include_atoms, ads_indices=None):
         atoms = [atom for atom in self.all if atom[3] in ADS_ELEMENTS]
+        if ads_indices is None:
+            ads_indices = getattr(self, "ads_indices", None)
+        if ads_indices is not None:
+            from ..constraints import _indices
+            ids = _indices(ads_indices, len(self.all), "adsorbate indices")
+            active = [self.all[i] for i in ids]
+            if not active or any(a[3] not in ADS_ELEMENTS for a in active):
+                raise ValueError("Invalid adsorbate composition")
+            # Keep the normal bond window for cross-boundary contacts, even at TS.
+            if len(active) < len(atoms):
+                chosen = set(map(tuple, active))
+                _, whole = self.searchbond(atoms)
+                if any((x in chosen) != (y in chosen) for x,y in whole.edges):
+                    return ["substrate_bond"], []
+            atoms = active
         _, graph = self.searchbond(atoms, bond_min, bond_max)
         graph.add_nodes_from(map(tuple, atoms))
 
         names = []
         groups = []
         for atom in nx.isolates(graph):
-            if atom[3] != "C":
+            if ads_indices is not None or atom[3] != "C":
                 names.append(atom[3])
                 if include_atoms:
                     groups.append([list(atom)])
@@ -861,11 +883,11 @@ class struct(object):
         order = AtomOrder.from_symbols([a[3] for a in atoms])
         return [atoms[i] for i in order.new_to_old]
 
-    def delaunaysites(self, alpha=0.45, filt=False, mask=((0, 1.0), (0, 1.0)),
-                      *, periodic_fallback=False):
+    def delaunaysites(self, alpha=None, filt=False, mask=((0, 1.0), (0, 1.0)),
+                      *, periodic_fallback=False, anchors=()):
         """Return fractional adsorption sites from the exposed surface atoms."""
         try:
-            surfaceatoms = self.getsurface(alpha)
+            surfaceatoms = self.getsurface(alpha, anchors=anchors)
         except IndexError as exc:
             # trimesh can fail while repairing an empty alpha mesh on open slabs.
             if not periodic_fallback or "too many indices" not in str(exc):
@@ -873,9 +895,10 @@ class struct(object):
             surfaceatoms = []
         if periodic_fallback and not surfaceatoms:
             # Keep the uppermost 1.5 Angstrom as seeds for the periodic triangulation.
-            heights = [self.tran2c(row)[2] for row in self.all]
+            substrate = [self.all[i] for i in self._substrate_indices()]
+            heights = [self.tran2c(row)[2] for row in substrate]
             top = max(heights)
-            surfaceatoms = [row for row,z in zip(self.all,heights) if z >= top - 1.5]
+            surfaceatoms = [row for row,z in zip(substrate,heights) if z >= top - 1.5]
 
         extsurf = self.extent_surface(surfaceatoms)
 

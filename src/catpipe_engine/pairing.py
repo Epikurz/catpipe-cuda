@@ -158,7 +158,9 @@ def _member_validator(graph, factor):
             archive = ALLSTR([])
             archive.blocked = [_block(out.frames[idx], out.results[idx], idx)[0]]
             archive.allstr = carblocklist2strulist(archive.blocked)
-            labels = archive.recog(database(), overlap_factor=factor, device="cpu")
+            from .roles import grouped
+            labels = archive.recog(database(), overlap_factor=factor, device="cpu",
+                                   ads_by_frame=[grouped(out.frames[idx])])
             cache[key] = not archive.geometry_rejections and labels == [out.labels[representative]]
         return cache[key]
 

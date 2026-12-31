@@ -55,7 +55,8 @@ def _enumerate(slab, parts, element, site, height, min_cores, max_distance,
     if standard[0,0] < 0:
         rotation = -rotation
     surface = carblocklist2strulist([_block(slab,None,0)[0]])[0][0]
-    sites = surface.delaunaysites(.45,True,periodic_fallback=True)
+    sites = surface.delaunaysites(filt=True,periodic_fallback=True,
+                                  anchors={part[0].symbol for part in parts})
     if site is not None:
         sites = site.sites(surface,sites,core=False,add_center=True)
     unique = {}
@@ -187,6 +188,10 @@ def transfer(engine, slab, directory, *, donor, acceptor, element, ads=ADS, grap
                            options.get("active_indices"))
     candidates = _enumerate(slab,parts,element,site,height,min_cores,max_distance,
                             max_structures,overlap_factor,geometry_device,region)
+    from .roles import mark
+    for left, right, *_ in candidates:
+        for frame in (left, right):
+            mark(frame, range(len(slab),len(frame)))
     outputs = []
     for k, key in enumerate(("is_batch", "fs_batch")):
         opts = dict(options)

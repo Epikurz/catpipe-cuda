@@ -27,13 +27,18 @@ def verify_dissociation(c, rules, ts_energy):
     archive = ALLSTR([])
     archive.blocked = [_block(e.structure,e.relaxation,i)[0] for i,e in enumerate(ends)]
     archive.allstr = carblocklist2strulist(archive.blocked)
-    labels = archive.recog(rules.graph,overlap_factor=rules.factor,device="cpu")
+    from .roles import grouped
+    traced = "ads_indices" in rules.reaction or "is_atoms_A" in rules.reaction
+    groups = [grouped(e.structure,rules.ids) for e in ends] if traced else None
+    labels = archive.recog(rules.graph,overlap_factor=rules.factor,device="cpu",ads_by_frame=groups)
     for endpoint,names in zip(info["endpoints"],labels,strict=True):
         endpoint["labels"] = names
     if archive.geometry_rejections:
         return dict(info,reason="geometry")
     transfer = rules.reaction.get("type") == "transfer"
     def expected(names):
+        if traced:
+            return Counter(names)
         return Counter([s for s in names if s != "C"] or ["C"])
     if rules.reaction.get("type") == "diffuse":
         from .pairing import _mic

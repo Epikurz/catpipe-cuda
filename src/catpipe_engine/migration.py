@@ -16,6 +16,12 @@ from .workflow import DissociationRun, _search, _ts_window, ts_controls
 
 
 def adsorbate_ids(atoms, slab):
+    from .roles import selected
+    ids = selected(atoms)
+    if ids is not None:
+        if Counter(atoms.get_chemical_symbols()) != Counter(slab.get_chemical_symbols()) + Counter(atoms[i].symbol for i in ids):
+            raise ValueError("Inconsistent substrate composition")
+        return ids
     # Stable element grouping leaves the slab atoms first within each block.
     remaining = Counter(slab.get_chemical_symbols())
     ids = []

@@ -2,15 +2,21 @@
 
 **GPU workflows for surface reactions · 表面反应的 GPU 批量计算**
 
-[Release v0.8.3 · 版本下载](https://github.com/Epikurz/catpipe-cuda/releases/tag/v0.8.3) · [Install · 安装](INSTALL.md) · [OC20NEB examples · 测试案例](benchmarks/oc20neb/README.md) · [Citation · 引用](CITATION.cff)
+[Changes v0.8.4 · 更新说明](docs/RELEASE-0.8.4.md) · [Install · 安装](INSTALL.md) · [OC20NEB examples · 测试案例](benchmarks/oc20neb/README.md) · [Citation · 引用](CITATION.cff)
 
 CatPipe CUDA starts from a surface and a reaction list. It relaxes candidate structures, pairs reactants with products, searches for transition states and checks where each downhill path ends. Use the command line, the interactive menu or the local GUI.
 
 CatPipe CUDA 从表面结构和反应列表出发，批量弛豫候选构型，配对初末态，搜索过渡态，并检查沿虚频方向双向下坡后得到的物种。可使用命令行、交互菜单或本地图形工作台。
 
+## What's new in v0.8.4 · 本版更新
+
+This release fixes reactive atom tracking on slabs containing C, N, O or H. A periodic rolling sphere replaces alpha shapes for adsorption, dissociation and transfer. HPNN2 can now [benchmark your GPU and tune batch sizes by stage](docs/GPU_TUNING.md) with `batch_size = "auto"`.
+
+本版修复了含 C、N、O、H 的 slab 中反应原子与基底原子混淆的问题。吸附、解离和转移默认采用周期滚动球算法替代 Alpha Shape。HPNN2 设置 `batch_size = "auto"` 后，可根据当前 GPU 的实测结果自动调节各阶段批量。
+
 ## OC20NEB examples · OC20NEB 测试案例
 
-[Download 14 cases · 下载 14 个案例](https://github.com/Epikurz/catpipe-cuda/releases/download/v0.8.3/CatPipe-OC20NEB-v0.8.3.zip) · [English guide](benchmarks/oc20neb/README.md) · [中文指南](benchmarks/oc20neb/README.zh-CN.md) · [Search results · 搜索记录](benchmarks/oc20neb/reference.csv) · [DFT profiles · 路径对照图](benchmarks/oc20neb/profiles.png)
+[Download 14 cases · 下载 14 个案例](https://github.com/Epikurz/catpipe-cuda/releases/download/v0.8.4/CatPipe-OC20NEB-v0.8.4.zip) · [English guide](benchmarks/oc20neb/README.md) · [中文指南](benchmarks/oc20neb/README.zh-CN.md) · [Search results · 搜索记录](benchmarks/oc20neb/reference.csv) · [DFT profiles · 路径对照图](benchmarks/oc20neb/profiles.png)
 
 The source tree and standalone ZIP contain the same 14 cases. Each search starts from a bare slab and a reaction, without DFT endpoints. Six cases have search references for both EquiformerV2 and TurboMACE + MatPES-PBE. The other eight have search references for MatPES-PBE only.
 

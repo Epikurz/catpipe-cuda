@@ -8,6 +8,7 @@ import numpy as np
 
 from .catpipe_output import CatPipeOutput, _candidate_atoms, _classify, _paths, _target
 from .relax_queue import RelaxRequest, relax_stage
+from .roles import grouped, mark
 from .ordering import AtomOrder, ELEMENT_ORDER, order_atoms
 from .lasp_output import _block
 from .fs_dedup import FSTolerances, pair_groups
@@ -55,7 +56,10 @@ def _generate(frame,reactant,products,db,site,factor,geometry_device="auto",uniq
     # permutation before optimization, including for interleaved elements.
     symbols = frame.get_chemical_symbols()
     order = list(AtomOrder.from_symbols(symbols,tuple(dict.fromkeys(symbols))).new_to_old)
-    ads_is = get_is(slab, reactant, db)
+    scope = grouped(frame)
+    if scope is not None:
+        slab.ads_indices = scope
+    ads_is = get_is(slab, reactant, db, ads_indices=scope)
     if not ads_is:
         raise MissingReactant(reactant)
     ads_ids = [order[slab.all.index(atom)] for atom in ads_is]
@@ -80,6 +84,7 @@ def _generate(frame,reactant,products,db,site,factor,geometry_device="auto",uniq
             continue
         a = frame.copy()
         a.info.pop("energy",None)
+        mark(a, ads_ids)
         a.info["ads_indices"] = ads_ids.copy()
         a.info["broken_bond"] = tuple(order[j] for j in x.info["broken_bond"])
         a.positions[order] = x.get_scaled_positions(wrap=False) @ frame.cell.array
@@ -197,7 +202,7 @@ def dissociate(engine, initials, directory, *, reactant, products, ads, graph, p
     before_pair = perf_counter()
     pair_wait = 0.
     if out.indices["recog"]:
-        expected = sorted(s for s in products if s!="C") or ["C"]
+        expected = sorted(products)
         if fs_dedup == "rmsd":
             out.pair_groups = pair_groups(out,expected,dist_dif,ene_diff,geometry_device)
         else:
@@ -276,7 +281,7 @@ def _initial_endpoint(a,order,energy,reactant,db,options):
     from ._chem.lasptools import carblocklist2strulist
     # The frame is already grouped in the requested element order.
     slab = carblocklist2strulist([_block(a,None,0)[0]])[0][0]
-    ids = get_is_index(slab,reactant,db)
+    ids = get_is_index(slab,reactant,db,ads_indices=grouped(a))
     if not ids:
         return None
     active = options.get("active_indices")

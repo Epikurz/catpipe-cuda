@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from . import batch_policy
 from .constraints import height_limit
 from .dimer import _validate, _prepare, _result_structure, DimerResult
 from .motion import motion
@@ -127,8 +128,11 @@ def dimer_batch(engine, structures, modes, *, fixed_indices=(), active_indices=N
                         slots = _batch_limit(n, width, len(indices), free)
                     else:
                         slots = min(len(indices), capacity)
-                    output = _solve(engine, batch, *inputs, slots, memory, steps, rot_max,
-                                    controls, width, check_interval, stream)
+                    def solve(count):
+                        return _solve(engine, batch, *inputs, count, memory, steps, rot_max,
+                                      controls, width, check_interval, stream)
+
+                    output, _ = batch_policy.retry(engine, ("dimer", n, width), slots, solve)
                     if not isinstance(output, int):
                         break
                     width = max(width*2, output)

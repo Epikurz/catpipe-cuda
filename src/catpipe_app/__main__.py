@@ -57,7 +57,10 @@ def execute(p, stage, resume):
         raise FileExistsError(f"{p.output} already exists, use resume or choose new output")
     batch = p.batch_size
     engine = project.campaign_engine(p, stage)
-    if batch == "auto" and p.backend in ("hpnn", "hpnn2"):
+    if batch == "auto" and p.backend == "hpnn2" and stage != "analyze":
+        from .tune import automatic
+        automatic(p, engine, stage)
+    elif batch == "auto" and p.backend == "hpnn":
         from catpipe_engine.frequency import _auto_batch
         engine.batch_size = _auto_batch(engine, p.atoms, 8)
     return run_network(engine, p.slab, p.output, p.plan, stage=stage, resume=resume)
@@ -105,7 +108,7 @@ def commands():
             cmd.add_argument("--single-point", action="store_true", help="load the trusted model and evaluate the slab on CUDA")
             cmd.add_argument("--no-model", action="store_true", help="skip model file existence check")
             cmd.add_argument("--show-plan", action="store_true", help="print only the resolved JSON plan")
-    tune = sub.add_parser("tune", help="benchmark TurboMACE RXN batches on the selected GPU")
+    tune = sub.add_parser("tune", help="benchmark HPNN2 or TurboMACE RXN batches on the selected GPU")
     tune.add_argument("-c", "--config", type=Path, default=Path("catpipe.toml"))
     tune.add_argument("--max-batch", type=int, default=256, help="trial frame limit (default 256)")
     tune.add_argument("--max-paths", type=int, default=32, help="parallel reaction limit (default 32)")

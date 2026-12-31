@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from . import batch_policy
 from .constraints import height_limit, selection
 
 # sqrt(eV / (amu Angstrom^2)) / (2 pi c), matching ASE's CODATA 2014.
@@ -189,7 +190,8 @@ def frequency(engine, structure, *, active_indices=None, fixed_indices=(), displ
     size = min(size, len(dofs) * nfree, getattr(engine, "system_limit", None) or size)
     while True:
         try:
-            raw = _force_hessian(engine, structure, dofs, delta, nfree, size)
+            raw, size = batch_policy.retry(engine, ("freq", len(structure.numbers), nfree), size,
+                              lambda count: _force_hessian(engine, structure, dofs, delta, nfree, count))
             break
         except torch.cuda.OutOfMemoryError:
             if not auto or size == 1:

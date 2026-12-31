@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .fs_guard import RejectedFS
+from .roles import mark, grouped, selected
 from .relax_queue import RelaxRequest, relax_stage
 from .ordering import ELEMENT_ORDER, order_atoms
 from ._chem import GRAPH
@@ -48,13 +49,16 @@ class CatPipeOutput:
         if isinstance(r, RejectedFS):
             raise ValueError(f"Rejected FS frame {i}: {r.reason}")
         x = Atoms(numbers=a.numbers,positions=r.positions,cell=a.cell,pbc=a.pbc)
+        ids = selected(a)
+        if ids is not None:
+            mark(x, ids)
         if r.active_indices is not None:
             x.set_constraint(FixAtoms(mask=~np.isin(np.arange(len(x)),r.active_indices)))
         x.calc = SinglePointCalculator(x,energy=r.energy,forces=r.forces,stress=r.stress)
         return x
 
 
-def _dedup(blocks, eligible, target, dist_dif, ene_diff, geometry_device, match=None):
+def _dedup(blocks, eligible, target, dist_dif, ene_diff, geometry_device, match=None, roles=None):
     from ._chem.lasptools import ALLSTR, carblocklist2strulist
 
     if not eligible:
@@ -65,6 +69,10 @@ def _dedup(blocks, eligible, target, dist_dif, ene_diff, geometry_device, match=
     archive.allstr = carblocklist2strulist(archive.blocked)
     if len(archive.allstr)!=len(eligible):
         raise ValueError("CatPipe could not parse every optimized structure")
+    if roles is not None:
+        for slab, _, idx in archive.allstr:
+            if roles[idx] is not None:
+                slab.ads_indices = roles[idx]
     if match is None:
         archive.delsame(dist_dif=dist_dif,ene_diff=ene_diff,device=geometry_device)
     else:
@@ -80,10 +88,11 @@ def _dedup(blocks, eligible, target, dist_dif, ene_diff, geometry_device, match=
     return archive,clean
 
 
-def _selection(blocks, eligible, species, graph, target, dist_dif, ene_diff, overlap_factor, *, geometry_device, exact, match=None):
+def _selection(blocks, eligible, species, graph, target, dist_dif, ene_diff, overlap_factor, *, geometry_device, exact, match=None, frames=None):
     from ._chem.vacancy import find_site, block_atoms
 
-    archive,clean = _dedup(blocks,eligible,target,dist_dif,ene_diff,geometry_device,match)
+    roles = [grouped(frames[i]) for i in eligible] if frames is not None else None
+    archive,clean = _dedup(blocks,eligible,target,dist_dif,ene_diff,geometry_device,match,roles)
     representatives = [None] * len(blocks)
     if not clean:
         return [], [], representatives, {}
@@ -94,7 +103,8 @@ def _selection(blocks, eligible, species, graph, target, dist_dif, ene_diff, ove
     wanted = Counter(expected)
     # Keep the original block indices from delsame, even after energy sorting.
     archive.allstr = archive.cleanstr
-    labels = archive.recog(str(graph),overlap_factor=overlap_factor,device=geometry_device)
+    labels = archive.recog(str(graph),overlap_factor=overlap_factor,device=geometry_device,
+                           ads_by_frame=roles)
     rejected = {r["frame"]-1 for r in archive.geometry_rejections}
     site = find_site(target.parent)
     selected = []
@@ -104,7 +114,9 @@ def _selection(blocks, eligible, species, graph, target, dist_dif, ene_diff, ove
             continue
         if exact and species.count("C") > sum(a[3] == "C" for a in row[0].all):
             continue
-        if expected:
+        if roles is not None and roles[idx] is not None:
+            matches = Counter(names) == Counter(species) if exact else Counter(species) <= Counter(names)
+        elif expected:
             matches = Counter(names) == wanted if exact else set(expected).issubset(names)
         else:
             matches = archive._is_adsorbed_c(row[0]) and (not exact or names == ["C"])
@@ -171,7 +183,7 @@ def _classify(directory,frames,results,*,species,graph=GRAPH,prefix=None,parents
     stages,paths = _paths(base,save_initial,save_all,save_clean,forces)
     clean, recog, mapping, labels = _selection(
         [s for s,_ in pairs], eligible, species, graph, paths["recog"],
-        dist_dif, ene_diff, overlap_factor, geometry_device=geometry_device, exact=exact_labels,match=match)
+        dist_dif, ene_diff, overlap_factor, geometry_device=geometry_device, exact=exact_labels,match=match,frames=frames)
     out = _export(frames,results,pairs,stages,paths,forces,clean,recog)
     out.representatives = mapping
     out.labels = labels
@@ -210,8 +222,11 @@ def _export(frames,results,pairs,stages,paths,forces,clean,recog):
 def _candidate_atoms(slab):
     from ase import Atoms
     atoms = slab.getall()
-    return Atoms([x[3] for x in atoms],scaled_positions=[x[:3] for x in atoms],
+    a = Atoms([x[3] for x in atoms],scaled_positions=[x[:3] for x in atoms],
                  cell=slab.vector,pbc=True)
+    if hasattr(slab, "ads_indices"):
+        mark(a, slab.ads_indices)
+    return a
 
 
 @relax_stage

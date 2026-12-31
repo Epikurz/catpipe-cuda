@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from . import batch_policy
 from .dimer import _result_structure
 from .frequency import _batch_limit
 from .constraints import selection
@@ -280,7 +281,10 @@ def neb(engine, initial, final=None, *, n_images=None, fixed_indices=(), active_
         ends = [p.images[j] for _,p,_,_ in ready for j in (0,-1)]
         end_batch = min(paths, batch_size if batch_size!="auto" else
                         _batch_limit(len(fixed), neighbor_capacity, paths, torch.cuda.mem_get_info(dev)[0]))
-        endpoints = np.array([p.energy for p in engine.calculate_batch(ends, batch_size=end_batch)]).reshape(paths,2)
+        predictions, _ = batch_policy.retry(
+            engine, ("neb", max(len(r[3]) for r in ready), neighbor_capacity), end_batch,
+            lambda count: engine.calculate_batch(ends, batch_size=count))
+        endpoints = np.array([p.energy for p in predictions]).reshape(paths,2)
     if paths>1:
         n = max(len(r[3]) for r in ready)
         path = np.zeros((paths, m+2, n, 3))
@@ -307,10 +311,13 @@ def neb(engine, initial, final=None, *, n_images=None, fixed_indices=(), active_
                 while True:
                     capacity = (_capacity(n, width, paths, m, torch.cuda.mem_get_info(dev)[0])
                                 if batch_size == "auto" else min(batch_size, paths*m))
-                    out = _solve(engine, batch, path, fixed, endpoints, width, capacity, stream,
-                                 steps-elapsed, delay, spring, fmax, dt, dtmax, maxstep,
-                                 check_interval, method, damping, spacing=spacing,
-                                 refine_every=refine_every if dynamic and m<max_images else 0)
+                    def solve(count):
+                        return _solve(engine, batch, path, fixed, endpoints, width, count, stream,
+                                      steps-elapsed, delay, spring, fmax, dt, dtmax, maxstep,
+                                      check_interval, method, damping, spacing=spacing,
+                                      refine_every=refine_every if dynamic and m<max_images else 0)
+
+                    out, _ = batch_policy.retry(engine, ("neb", n, width), capacity, solve)
                     if not isinstance(out, int):
                         break
                     width = max(width*2, out)

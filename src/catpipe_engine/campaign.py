@@ -233,10 +233,14 @@ def index_results(root):
 def run_network(engine, slab, directory, plan, *, stage="search", resume=False):
     """Scope TS batch limits to this campaign, even when the engine is reused."""
     settings = plan.get("performance", {}) if isinstance(plan, dict) else {}
+    report = getattr(engine, "_auto_report", None)
+    if report:
+        settings = {**report["selected"], **settings}
+        settings.pop("parallel_reactions", None)
     if not settings or stage == "analyze":
         return _network(engine, slab, directory, plan, stage=stage, resume=resume)
-    if getattr(engine, "backend", None) != "turbomace":
-        raise ValueError("Per-stage performance settings require TurboMACE")
+    if getattr(engine, "backend", None) not in ("turbomace", "hpnn2"):
+        raise ValueError("Per-stage performance settings require TurboMACE or HPNN2")
     previous = getattr(engine, "rxn_batches", None)
     engine.rxn_batches = settings
     try:
@@ -272,7 +276,7 @@ def _network(engine, slab, directory, plan, *, stage, resume):
         if previous and previous.get("jobs") and stage == "prepare":
             raise ValueError("Preparation already complete. Resume with filter or search")
         if read(root/"signature.json") != stamp:
-            raise ValueError("Campaign inputs changed or missing signature")
+            raise ValueError("Campaign inputs changed or missing signature. Check surface method and version or use a fresh output directory")
     else:
         root.mkdir(parents=True)
         _write(root/"plan.json", plan)
@@ -281,6 +285,11 @@ def _network(engine, slab, directory, plan, *, stage, resume):
     emit = Events(root)
     emit("start", stage=stage, resume=resume, species=len(species), reactions=len(tasks),
          backend=getattr(engine, "backend", "hpnn"), device=str(engine.device), batch=engine.batch_size, model=str(engine.model_path))
+    report = getattr(engine, "_auto_report", None)
+    if report:
+        _write(root/"autotune.json", report)
+        plan = dict(plan, performance=engine.rxn_batches,
+                    parallel_reactions=report["selected"].get("parallel_reactions", plan.get("parallel_reactions", 1)))
     surface_dir = root/"surface"
     prepared = surface_dir/"surface.vasp"
     surface = read(surface_dir/"status.json")

@@ -15,6 +15,9 @@ class ads_generator(object):
         self.overlap_factor = overlap_factor
         from .vacancy import find_site
         local_site = find_site(workpath)
+        anchors = {rows[0][3] for key,rows in self.db.items()
+                   if key == adsname or key.startswith(adsname+"__conf")
+                   or (adsname == "CO" and key == "CO_tilt")}
         if isinstance(mask, str):
             from ase.io import read
             from .surface_periodicity import search_region
@@ -22,7 +25,7 @@ class ads_generator(object):
             atoms = read(slabfile, format="vasp")
             region = search_region(atoms, mask, symprec, local_site, fixed_indices, active_indices)
             self.region = region
-            sites = self.slab.delaunaysites(0.45, True, periodic_fallback=True)
+            sites = self.slab.delaunaysites(filt=True, periodic_fallback=True, anchors=anchors)
             # A vacancy task is anchored at a specific location in the full cell.
             self.sites = sites if local_site is not None else region.fold_sites(sites, atoms.cell.array)
             rectangle = region.rectangular_mask
@@ -32,7 +35,11 @@ class ads_generator(object):
                   f"fractional a,b basis {region.basis.tolist()}{details}, "
                   f"sites {len(sites)} -> {len(self.sites)}{locality}")
         else:
-            self.sites = self.slab.delaunaysites(0.45, filt, mask)
+            self.sites = self.slab.delaunaysites(filt=filt, mask=mask, periodic_fallback=True, anchors=anchors)
+        selection = self.slab.surface_selection
+        params = (f"radii={selection.probes}" if selection.method == "probe" else
+                  f"alpha={selection.alpha} interval={selection.interval}")
+        print(f"  [surface] {selection.method} {params} indices_0based={list(selection.indices)}")
         if local_site is not None:
             self.sites = local_site.sites(self.slab, self.sites, add_center=True)
         #self.save_path = os.path.join(workpath,"initial_structures")

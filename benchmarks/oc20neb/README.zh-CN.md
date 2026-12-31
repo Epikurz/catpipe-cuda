@@ -1,6 +1,6 @@
 # OC20NEB 双后端测试案例
 
-**CatPipe CUDA v0.8.3** · [English](README.md) · [案例清单](cases.json) · [参考结果](reference.csv)
+**CatPipe CUDA v0.8.4** · [English](README.md) · [案例清单](cases.json) · [参考结果](reference.csv)
 
 本包包含 14 个案例。每个案例都从裸表面和反应式出发，生成吸附构型、配对初末态，再用 CI-NEB 和 Dimer 搜索过渡态。搜索时不读取 DFT 初末态、过渡态或能量标签。
 
@@ -18,7 +18,7 @@ python run.py eqv2 --case 9943_100-1 --prepare-only --out runs/preview
 
 ## 2. 准备模型并运行
 
-按[安装指南](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/INSTALL.md)准备 GPU 环境。模型权重需另行取得。下载前请阅读[来源、校验方式和使用条款](README.md#setup-and-weights)，尤其注意 MatPES-PBE 的学术非商业使用限制。下列命令均在案例包目录执行。
+按[安装指南](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.4/INSTALL.md)准备 GPU 环境。模型权重需另行取得。下载前请阅读[来源、校验方式和使用条款](README.md#setup-and-weights)，尤其注意 MatPES-PBE 的学术非商业使用限制。下列命令均在案例包目录执行。
 
 ### TurboMACE + MatPES-PBE
 
@@ -30,7 +30,7 @@ python run.py turbomace --case 9943_100-1 --out runs/smoke
 
 ### EquiformerV2
 
-按[后端指南](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.3/docs/BACKENDS.md#eqv2)在 CatPipe 源码根目录准备 `overlay` 和 `extra`。把下面的路径改为该源码根目录。只对 EquiformerV2 进程设置这些依赖。
+按[后端指南](https://github.com/Epikurz/catpipe-cuda/blob/v0.8.4/docs/BACKENDS.md#eqv2)在 CatPipe 源码根目录准备 `overlay` 和 `extra`。把下面的路径改为该源码根目录。只对 EquiformerV2 进程设置这些依赖。
 
 ```bash
 bash models.sh eqv2

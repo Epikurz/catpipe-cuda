@@ -26,12 +26,12 @@ def signature(engine, slab, plan):
     d3 = getattr(engine, "dispersion", None)
     if plan.get("with_D3", True) != (d3 is not None):
         raise ValueError("with_D3 differs from the resident Engine")
-    stamp = dict(schema=2, plan=plan, model=digest(engine.model_path), slab=digest(slab),
+    from ._chem.surface_probe import surface_method
+    stamp = dict(schema=2, surface_method=surface_method()+"-v2", plan=plan, model=digest(engine.model_path), slab=digest(slab),
                  ads=digest(ADS), graph=digest(GRAPH),
                  dispersion=[d3.xc, d3.damping, d3.backend] if d3 is not None else None)
     if d3 is not None and d3.backend in ("fast", "reference", "cc-d3-fast", "cc-d3-reference"):
         stamp["cc_d3_revision"] = "standard-cn-v1"
-    # Preserve the exact signature of existing campaigns, including old HPNN runs.
     if getattr(engine, "backend", None) == "hpnn2":
         stamp["backend"] = "hpnn2"
     if getattr(engine, "backend", None) == "dpa3":
@@ -57,7 +57,8 @@ def save_pool(folder, out):
         if result.active_indices is not None:
             masks[i] = False
             masks[i, result.active_indices] = True
-    meta = dict(indices=out.indices, members=out.members, labels=out.labels,
+    from .roles import selected
+    meta = dict(ads_indices=[selected(a) for a in out.frames], indices=out.indices, members=out.members, labels=out.labels,
                 scalars=[[r.energy, r.fmax, r.steps, r.evaluations, r.converged] for r in out.results])
     np.savez(path, meta=json.dumps(meta, default=_json_default, allow_nan=False),
              numbers=first.numbers, cell=first.cell.array, pbc=first.pbc, masks=masks,
@@ -79,6 +80,11 @@ def load_pool(folder, checksum):
                                              meta["scalars"], strict=True):
             a = base.copy()
             a.positions[:] = xyz
+            if "ads_indices" in meta:
+                from .roles import mark
+                ids = meta["ads_indices"][len(frames)]
+                if ids is not None:
+                    mark(a, ids)
             frames.append(a)
             results.append(Relaxation(xyz, scalars[0], forces, *scalars[1:], np.flatnonzero(mask)))
     return CatPipeOutput(frames, results, meta["indices"], {},

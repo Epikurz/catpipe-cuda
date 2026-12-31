@@ -97,6 +97,37 @@ class CatPipeRules:
         self.kind = reaction["type"]
         self.settings = oxygen_settings(data,reaction) if self.kind=="transfer" and reaction.get("X")!="H" else {}
         self.factor = reaction.get("overlap_factor", .7)
+        # Resolve identity once for IS matching, mode classification and both descents.
+        from .roles import selected
+        reaction = dict(reaction)
+        if self.kind in ("dissociate", "diffuse", "transfer"):
+            ids = (list(reaction["is_atoms_A"]) + list(reaction["is_atoms_B"])
+                   if self.kind == "transfer" and "is_atoms_A" in reaction and "is_atoms_B" in reaction
+                   else reaction.get("ads_indices"))
+            # A diffusion segment may move only one fragment of the marked parent.
+            # Spectators still belong to that parent, but never to the moving group.
+            spectators = set()
+            if self.kind == "diffuse":
+                spectators = set(_indices(reaction.get("spectator_indices", ()),
+                                          len(initial), "spectator atoms").tolist())
+                if spectators:
+                    reaction["spectator_indices"] = sorted(spectators)
+            if ids is not None:
+                ids = sorted(_indices(ids, len(initial), "reaction atoms").tolist())
+                if spectators.intersection(ids):
+                    raise ValueError("Moving atoms and spectator atoms overlap")
+            for endpoint in (initial, final):
+                marked = selected(endpoint)
+                if marked is None:
+                    continue
+                if ids is None:
+                    ids = sorted(set(marked) - spectators)
+                if set(marked) != set(ids) | spectators:
+                    raise ValueError("Conflicting adsorbate indices in reaction and endpoints")
+            if spectators and ids is None:
+                raise ValueError("Spectators require a marked endpoint or moving atom indices")
+            if ids is not None and self.kind != "transfer":
+                reaction["ads_indices"] = ids
         self.reaction = reaction
         self.ads = json.loads((cfg.parent/data.get("adsjson",ADS)).read_text())
         self.graph = str(cfg.parent/data.get("graphjson", "ads_graph.json" if (cfg.parent/"ads_graph.json").exists() else GRAPH))
@@ -116,7 +147,9 @@ class CatPipeRules:
                 self.limit = -10
             elif self.kind in ("dissociate","diffuse"):
                 self.name = reaction["is_name"]
-                ids = get_is_index(all2struct(str(path))[0][0],self.name,self.ads)
+                from .roles import grouped
+                scope = grouped(initial,reaction.get("ads_indices"))
+                ids = get_is_index(all2struct(str(path))[0][0],self.name,self.ads,ads_indices=scope)
                 if not ids:
                     raise ValueError("CatPipe could not identify initial adsorbate")
                 # ARC parser groups by first occurrence. External indices remain in ARC order.
@@ -178,13 +211,14 @@ class CatPipeRules:
                     return dict(info,reason="weak_mode")
                 slab = all2struct(str(ts))[0][0]
                 limit = _ts_bond_limit(a, slab, self, info)
+                scope = self.grouping.indices(self.ids).tolist() if "ads_indices" in self.reaction else None
 
                 def evaluate_mode(displacement):
                     with vector.open("w") as f:
                         f.write(f" ******mode 1 ******\n{freq} cm**-1\n")
                         np.savetxt(f,self.grouping.vectors(displacement))
                     return anal_mode(str(ts),str(vector),self.name,*self.products,self.ads,
-                                     self.graph,bmax=limit,freq_min=self.limit,overlap_factor=self.factor)
+                                     self.graph,bmax=limit,freq_min=self.limit,overlap_factor=self.factor,ads_indices=scope)
 
                 quality = evaluate_mode(v)
                 # A moving methyl fragment can have its largest displacement on H.
@@ -196,7 +230,7 @@ class CatPipeRules:
                         if evaluate_mode(weighted) == "good":
                             info.update(cartesian_quality=quality, mass_assisted=True)
                             quality = "good"
-                bonds = get_bond(slab,self.name,*self.products,self.ads,bmax=limit)
+                bonds = get_bond(slab,self.name,*self.products,self.ads,bmax=limit,ads_indices=scope)
                 info["bonds"] = []
                 for i,j,axis,length in bonds:
                     i,j = self.grouping.indices([i,j],inverse=True).tolist()

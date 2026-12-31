@@ -1,4 +1,4 @@
-"""Short, non-production GPU trials for one TurboMACE reaction project."""
+"""Short, non-production GPU trials for one HPNN2 or TurboMACE reaction project."""
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -95,6 +95,8 @@ def sweep(engine, p, args, source):
     from catpipe_engine.auto_ts import _dimer_settings
 
     name, frames, finals, ids, bare = source
+    from catpipe_engine import batch_policy
+    hp = p.backend == "hpnn2"
     dev = engine.device
     a = frames[0]
     engine.calculate(a)
@@ -102,9 +104,11 @@ def sweep(engine, p, args, source):
     free, total = torch.cuda.mem_get_info(dev)
     # Conservative initial bound, then measure actual candidates with memory checks.
     n = len(a)
-    cap = min(args.max_batch, engine.system_limit or args.max_batch,
+    cap = min(args.max_batch, getattr(engine, "system_limit", None) or args.max_batch,
               max(1, free // (2*512*1024*n)))
-    report = dict(gpu=torch.cuda.get_device_name(dev), device=str(dev), free_MiB=free//2**20,
+    if hp:
+        cap = min(cap, 64)
+    report = dict(backend=p.backend, gpu=torch.cuda.get_device_name(dev), device=str(dev), free_MiB=free//2**20,
                   total_MiB=total//2**20, model=str(p.model), slab=str(p.slab),
                   d3=p.plan.get("with_D3", True), d3_backend=getattr(engine.dispersion, "backend", None),
                   species=name, atoms=n, adsorbate_atoms=len(ids), is_samples=len(frames),
@@ -116,7 +120,16 @@ def sweep(engine, p, args, source):
 
     def measure(stage, grid, count, run, unit="frames"):
         rows = report["trials"][stage] = []
+        if hp:
+            grid = sorted(set([1, *grid] + ([48] if max(grid) >= 48 else [])))
         for batch in grid:
+            if hp:
+                batch_policy.release(engine)
+                baseline = torch.cuda.memory_reserved(dev)
+                available = torch.cuda.mem_get_info(dev)[0]
+                if rows and available - total//5 < rows[-1]["peak_bytes"] * batch / rows[-1]["batch"]:
+                    rows.append(dict(batch=batch, status="memory_guard"))
+                    break
             work = count(batch) if callable(count) else count
             row = dict(batch=batch, items=work, unit=unit, blocks=math.ceil(work/batch))
             rows.append(row)
@@ -135,16 +148,32 @@ def sweep(engine, p, args, source):
                            free_after_MiB=remaining//2**20,
                            torch_peak_MiB=torch.cuda.max_memory_reserved(dev)//2**20)
                 print(f"  {stage:20} {batch:4}  {median(times):8.2f} ms  {work} {unit}", flush=True)
-                if remaining < min(total//8, free//3):
+                if hp:
+                    row["peak_bytes"] = max(0, torch.cuda.max_memory_reserved(dev) - baseline)
+                if remaining < (total//5 if hp else min(total//8, free//3)):
                     row["status"] = "low_memory"
                     break
             except RuntimeError as exc:
-                if not isinstance(exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(exc).lower():
+                if not batch_policy.oom(exc) and (hp or "out of memory" not in str(exc).lower()):
                     raise
                 row.update(status="oom")
-                torch.cuda.empty_cache()
+                if not hp:
+                    torch.cuda.empty_cache()
                 break
-        winner = best(rows)
+        if hp:
+            batch_policy.release(engine)
+        if hp and rows[0]["status"] == "low_memory":
+            # The smallest possible batch ran. No further reduction is possible.
+            report.setdefault("reserve_unmet", []).append(stage)
+            winner = rows[0]
+        else:
+            winner = best(rows)
+        if hp and stage != "parallel_reactions":
+            kind = {"neb_batch":"neb", "dimer_slots":"dimer", "freq_batch":"freq",
+                    "full_freq_batch":"freq"}.get(stage, "relax")
+            cost = math.ceil(winner["peak_bytes"] / (winner["batch"] * n))
+            costs = report.setdefault("bytes_per_atom", {})
+            costs[kind] = max(costs.get(kind, 0), cost)
         report["selected"][stage] = winner["batch"]
         report["schedule"][stage] = {k: winner[k] for k in ("batch", "items", "blocks", "unit")}
         return winner["batch"]
@@ -161,6 +190,8 @@ def sweep(engine, p, args, source):
         work = copies(pool, size)
         limit = min(size, cap)
         grid = candidates(limit, min(16, max(1, limit//4)))
+        if hp:
+            grid = candidates(limit)
         original = p.plan.get("performance", {}).get(stage, p.batch_size)
         if isinstance(original, int) and grid[0] <= original <= limit:
             grid = sorted(set(grid + [original]))
@@ -168,7 +199,7 @@ def sweep(engine, p, args, source):
                          lambda b: engine.optimize(work, batch_size=b, fmax=tol, steps=steps))
         # Short runs overvalue the last force call and ignore LBFGS queue refill.
         # Recheck the top two FS sizes as well as the current setting if tested.
-        if stage == "fs_batch" and p.plan.get("steps", 500) > steps:
+        if not hp and stage == "fs_batch" and p.plan.get("steps", 500) > steps:
             valid = sorted((r for r in report["trials"][stage] if r["status"] == "ok"),
                            key=lambda r: r["ms_per_item"])
             finalists = {r["batch"] for r in valid[:2]}
@@ -187,9 +218,9 @@ def sweep(engine, p, args, source):
     measure("surface_batch", candidates(min(len(bare), cap)), len(bare),
             lambda b: engine.optimize(bare, batch_size=b, steps=opt_steps, fmax=opt_tol))
     size = cap if p.plan.get("batch_is") else len(frames)
-    relaxation("is_batch", frames, size,
+    relaxation("is_batch", frames, cap if hp else size,
                opt_steps, opt_tol)
-    if not p.tasks:
+    if not p.tasks or getattr(args, "stage", None) == "prepare":
         return report
     if any(t["type"] in ("dissociate", "transfer") for t in p.tasks):
         # Keep the workload independent of the largest batch to avoid favoring
@@ -200,7 +231,10 @@ def sweep(engine, p, args, source):
             size = min(size, p.plan["max_fs_num"])
         if p.plan.get("batch_fs"):
             size = max(cap, size)
-        relaxation("fs_batch", finals or frames, size, opt_steps, opt_tol)
+        relaxation("fs_batch", finals or frames, cap if hp else size, opt_steps, opt_tol)
+        report["fs_source"] = "generated" if finals else "IS proxy"
+    if getattr(args, "stage", None) == "filter":
+        return report
     task = next((t for t in p.tasks if t["left"][0] == name), p.tasks[0])
     cfg = options(p.plan, task)
     report["representative_task"] = task["name"]
@@ -212,10 +246,10 @@ def sweep(engine, p, args, source):
     ends = [x.copy() for x in starts]
     for x in ends:
         x.positions[ids, 2] += .35
-    preds = engine.calculate_batch(starts+ends, batch_size=min(cap, 8))
+    preds = engine.calculate_batch(starts+ends, batch_size=1 if hp else min(cap, 8))
     energies = [(preds[i].energy, preds[i+paths].energy) for i in range(paths)]
     report.update(images=images, representative_profile=cfg["ts_profile"], path_sample="vertical displacement 0.35 A, not a TS",
-                  opt_steps=opt_steps, fs_source="generated" if finals else "IS proxy")
+                  opt_steps=opt_steps)
     def bands(k, batch):
         return engine.neb_batch(list(zip(starts[:k], ends[:k])), n_images=images,
                                 steps=4, climb_after=2, batch_size=batch,
@@ -264,9 +298,38 @@ def sweep(engine, p, args, source):
     return report
 
 
+def calibrate(engine, p, args):
+    from catpipe_engine import batch_policy
+    start = perf_counter()
+    hp = p.backend == "hpnn2"
+    if hp:
+        engine._tuning = True
+    try:
+        with TemporaryDirectory() as tmp:
+            report = sweep(engine, p, args, samples(p, Path(tmp), engine))
+    finally:
+        if hp:
+            engine._tuning = False
+            batch_policy.release(engine)
+    report["elapsed_s"] = perf_counter() - start
+    return report
+
+
+def automatic(p, engine, stage):
+    from types import SimpleNamespace
+    args = SimpleNamespace(max_batch=64, max_paths=p.plan.get("parallel_reactions", 1),
+                           repeats=1, stage=stage)
+    report = calibrate(engine, p, args)
+    report["effective"] = {**report["selected"], **p.plan.get("performance", {})}
+    engine._auto_report = report
+    engine._batch_bytes = report["bytes_per_atom"]
+    engine.batch_size = report["selected"]["is_batch"]
+    print("HPNN2 calibrated", report["selected"], flush=True)
+
+
 def run(p, args):
-    if p.backend != "turbomace":
-        raise ValueError("GPU tuning currently requires a TurboMACE .tmace project")
+    if p.backend not in ("turbomace", "hpnn2"):
+        raise ValueError("GPU tuning currently requires a TurboMACE or HPNN2 project")
     if not (1 <= args.max_batch <= 4096 and 1 <= args.max_paths <= 128 and 1 <= args.repeats <= 20):
         raise ValueError("Expected max-batch 1..4096, max-paths 1..128, repeats 1..20")
     path = args.config.resolve()
@@ -274,11 +337,8 @@ def run(p, args):
     log = dest.with_suffix(".json")
     if dest.exists() or log.exists() or dest.is_symlink() or log.is_symlink():
         raise FileExistsError(f"Existing tuning output: {dest} or {log}")
-    start = perf_counter()
     engine = project.campaign_engine(p, "search")
-    with TemporaryDirectory() as tmp:
-        report = sweep(engine, p, args, samples(p, Path(tmp), engine))
-    report["elapsed_s"] = perf_counter() - start
+    report = calibrate(engine, p, args)
     save(path, dest, log, report)
 
 
@@ -286,6 +346,8 @@ def save(path, dest, log, report):
     from .menu import encode_toml
     data = project.config(path)
     selected = dict(report["selected"])
+    if report.get("backend") == "hpnn2":
+        data.setdefault("calculator", {})["batch_size"] = selected["is_batch"]
     if "parallel_reactions" in selected:
         data.setdefault("search", {})["parallel_reactions"] = selected.pop("parallel_reactions")
     data.setdefault("performance", {}).update(selected)
